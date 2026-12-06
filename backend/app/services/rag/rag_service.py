@@ -74,10 +74,11 @@ def ingest_reference_document(
     doc_record = {
         "id": document_id,
         "file_name": validated.file_name,
+        "file_path": storage_path,
+        "storage_path": storage_path,
         "document_type": document_type,
         "vendor_name": vendor_name.strip() if vendor_name and vendor_name.strip() else None,
         "file_hash": validated.file_hash,
-        "storage_path": storage_path,
         "mime_type": validated.mime_type,
         "page_count": processed.page_count,
     }
@@ -88,6 +89,7 @@ def ingest_reference_document(
             "document_id": document_id,
             "chunk_index": chunk.chunk_index,
             "page_number": chunk.page_number,
+            "chunk_text": chunk.content,
             "content": chunk.content,
             "embedding": embedding,
             "metadata": {
