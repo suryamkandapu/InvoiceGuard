@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   BookOpen,
+  CheckCircle2,
   FileCheck,
   FileWarning,
   Loader2,
@@ -11,6 +12,10 @@ import {
   ShieldCheck,
   UploadCloud,
 } from "lucide-react";
+import {
+  DuplicateInvoiceModal,
+  FriendlyNoticeModal,
+} from "@/components/AuditDialogs";
 import { AuditWorkspace } from "@/components/AuditWorkspace";
 import { KnowledgeBaseDrawer } from "@/components/KnowledgeBaseDrawer";
 import { InvoiceStatusBadge } from "@/components/StatusBadge";
@@ -20,9 +25,14 @@ import {
   deleteInvoiceById,
   fetchInvoiceDetail,
   fetchInvoices,
+  getFriendlyErrorSummary,
   uploadInvoiceFile,
 } from "@/lib/api";
-import type { InvoiceDetail, InvoiceSummary } from "@/types/invoice";
+import type {
+  DuplicateInvoiceInfo,
+  InvoiceDetail,
+  InvoiceSummary,
+} from "@/types/invoice";
 
 const STATUS_FILTERS = [
   "ALL",
@@ -47,7 +57,30 @@ export default function EditorialAuditDeskPage() {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [dragOver, setDragOver] = useState(false);
-  const [globalError, setGlobalError] = useState<string | null>(null);
+  const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
+
+  // Duplicate Invoice Modal state
+  const [duplicateModal, setDuplicateModal] = useState<{
+    open: boolean;
+    existingInvoice: DuplicateInvoiceInfo | null;
+    message?: string;
+  }>({
+    open: false,
+    existingInvoice: null,
+  });
+
+  // Friendly Notice Modal state (replaces raw red banners)
+  const [noticeModal, setNoticeModal] = useState<{
+    open: boolean;
+    title: string;
+    message: string;
+    severity: "warning" | "error";
+  }>({
+    open: false,
+    title: "",
+    message: "",
+    severity: "warning",
+  });
 
   // Knowledge base drawer state
   const [ragOpen, setRagOpen] = useState(false);
@@ -58,7 +91,6 @@ export default function EditorialAuditDeskPage() {
   const loadListAndSelect = useCallback(
     async (preferredId?: string) => {
       setLoadingList(true);
-      setGlobalError(null);
       try {
         const [healthy, list] = await Promise.all([
           checkBackendHealth(),
@@ -83,11 +115,13 @@ export default function EditorialAuditDeskPage() {
         }
       } catch (err) {
         setBackendOnline(false);
-        setGlobalError(
-          err instanceof ApiError
-            ? err.detail
-            : "Cannot connect to FastAPI backend at http://localhost:8000."
-        );
+        const friendly = getFriendlyErrorSummary(err);
+        setNoticeModal({
+          open: true,
+          title: friendly.title,
+          message: friendly.message,
+          severity: friendly.severity,
+        });
       } finally {
         setLoadingList(false);
         setLoadingDetail(false);
@@ -104,34 +138,69 @@ export default function EditorialAuditDeskPage() {
   async function handleSelectInvoice(id: string) {
     setSelectedId(id);
     setLoadingDetail(true);
-    setGlobalError(null);
     try {
       const detail = await fetchInvoiceDetail(id);
       setSelectedDetail(detail);
     } catch (err) {
-      setGlobalError(
-        err instanceof ApiError ? err.detail : "Failed to load invoice detail."
-      );
+      const friendly = getFriendlyErrorSummary(err);
+      setNoticeModal({
+        open: true,
+        title: friendly.title,
+        message: friendly.message,
+        severity: friendly.severity,
+      });
     } finally {
       setLoadingDetail(false);
     }
   }
 
+  async function handleViewExistingInvoice(existingId: string) {
+    setDuplicateModal({ open: false, existingInvoice: null });
+    setStatusFilter("ALL");
+    setSearchQuery("");
+    if (!invoices.some((inv) => inv.id === existingId)) {
+      await loadListAndSelect(existingId);
+    } else {
+      await handleSelectInvoice(existingId);
+    }
+  }
+
   async function handleFileUpload(file: File) {
+    if (uploading) return;
     setUploading(true);
-    setGlobalError(null);
+    setUploadSuccess(null);
     try {
       const created = await uploadInvoiceFile(file);
       const updatedList = await fetchInvoices();
       setInvoices(updatedList);
       setSelectedId(created.id);
       setSelectedDetail(created);
-    } catch (err) {
-      setGlobalError(
-        err instanceof ApiError
-          ? err.detail
-          : "Invoice upload & extraction failed."
+      setUploadSuccess(
+        `Uploaded "${created.file_name}" (${
+          created.vendor_name || "Vendor extracted"
+        }) — status: ${created.status}.`
       );
+    } catch (err) {
+      if (
+        err instanceof ApiError &&
+        err.status === 409 &&
+        err.code === "DUPLICATE_INVOICE" &&
+        err.existingInvoice
+      ) {
+        setDuplicateModal({
+          open: true,
+          existingInvoice: err.existingInvoice,
+          message: err.detail,
+        });
+      } else {
+        const friendly = getFriendlyErrorSummary(err);
+        setNoticeModal({
+          open: true,
+          title: friendly.title,
+          message: friendly.message,
+          severity: friendly.severity,
+        });
+      }
     } finally {
       setUploading(false);
     }
@@ -151,9 +220,13 @@ export default function EditorialAuditDeskPage() {
         setSelectedDetail(null);
       }
     } catch (err) {
-      setGlobalError(
-        err instanceof ApiError ? err.detail : "Failed to delete invoice."
-      );
+      const friendly = getFriendlyErrorSummary(err);
+      setNoticeModal({
+        open: true,
+        title: friendly.title,
+        message: friendly.message,
+        severity: friendly.severity,
+      });
     }
   }
 
@@ -273,9 +346,19 @@ export default function EditorialAuditDeskPage() {
 
       {/* Main Workspace */}
       <main className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col gap-6 px-6 py-6">
-        {globalError && (
-          <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs font-medium text-red-900 shadow-2xs">
-            {globalError}
+        {uploadSuccess && (
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-300 bg-emerald-50/95 px-4 py-3 text-xs font-medium text-emerald-950 shadow-2xs">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+              <span>{uploadSuccess}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setUploadSuccess(null)}
+              className="font-mono text-[11px] text-emerald-800 underline underline-offset-2 hover:text-emerald-950"
+            >
+              Dismiss
+            </button>
           </div>
         )}
 
@@ -284,19 +367,22 @@ export default function EditorialAuditDeskPage() {
           <label
             onDragOver={(e) => {
               e.preventDefault();
-              setDragOver(true);
+              if (!uploading) setDragOver(true);
             }}
             onDragLeave={() => setDragOver(false)}
             onDrop={(e) => {
               e.preventDefault();
               setDragOver(false);
+              if (uploading) return;
               const f = e.dataTransfer.files?.[0];
               if (f) handleFileUpload(f);
             }}
-            className={`flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-dashed px-5 py-4 transition lg:col-span-5 ${
-              dragOver
-                ? "border-amber-700 bg-amber-50/80"
-                : "border-stone-300 bg-white hover:border-stone-500 shadow-2xs"
+            className={`flex items-center justify-between gap-4 rounded-xl border border-dashed px-5 py-4 transition lg:col-span-5 ${
+              uploading
+                ? "cursor-not-allowed border-amber-300 bg-amber-50/50 opacity-85"
+                : dragOver
+                ? "cursor-pointer border-amber-700 bg-amber-50/80"
+                : "cursor-pointer border-stone-300 bg-white hover:border-stone-500 shadow-2xs"
             }`}
           >
             <div className="flex items-center gap-3.5">
@@ -310,7 +396,7 @@ export default function EditorialAuditDeskPage() {
               <div>
                 <p className="text-xs font-semibold text-[#141413]">
                   {uploading
-                    ? "Extracting & Running Deterministic Checks..."
+                    ? "Checking Duplicates & Extracting Invoice..."
                     : "Ingest Vendor Invoice (PDF, PNG, JPG, WEBP)"}
                 </p>
                 <p className="mt-0.5 text-[11px] text-stone-500">
@@ -507,6 +593,26 @@ export default function EditorialAuditDeskPage() {
         activeInvoiceId={selectedDetail?.id}
         activeVendorName={selectedDetail?.vendor_name}
         initialQuestion={ragQuestion}
+      />
+
+      {/* Duplicate Invoice Prevention Modal */}
+      <DuplicateInvoiceModal
+        open={duplicateModal.open}
+        existingInvoice={duplicateModal.existingInvoice}
+        summaryMessage={duplicateModal.message}
+        onClose={() =>
+          setDuplicateModal({ open: false, existingInvoice: null })
+        }
+        onViewExisting={handleViewExistingInvoice}
+      />
+
+      {/* Friendly Upload / Network Notice Modal */}
+      <FriendlyNoticeModal
+        open={noticeModal.open}
+        title={noticeModal.title}
+        message={noticeModal.message}
+        severity={noticeModal.severity}
+        onClose={() => setNoticeModal((prev) => ({ ...prev, open: false }))}
       />
     </div>
   );

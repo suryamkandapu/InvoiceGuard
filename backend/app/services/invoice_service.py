@@ -1,4 +1,5 @@
 import re
+import threading
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -10,8 +11,14 @@ from app.schemas.invoice import HumanReviewRequest, InvoiceDetailResponse
 from app.services.document_processor import process_document
 from app.services.llm_extractor import extract_invoice_data
 from app.services.storage_service import create_signed_invoice_url, upload_invoice_file
-from app.services.verification_engine import run_invoice_verification
+from app.services.verification_engine import (
+    CHECK_LABELS,
+    find_exact_duplicate_invoice,
+    run_invoice_verification,
+)
 from app.utils.file_validator import validate_uploaded_file
+
+_INVOICE_INGEST_LOCK = threading.Lock()
 
 
 def _num_to_float(val: Any) -> Optional[float]:
@@ -38,6 +45,48 @@ def _normalize_key(val: Optional[str]) -> Optional[str]:
         return None
     cleaned = re.sub(r"[^a-z0-9]", "", val.lower())
     return cleaned or None
+
+
+def _build_existing_invoice_payload(existing: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": str(existing["id"]),
+        "file_name": existing.get("file_name"),
+        "vendor_name": existing.get("vendor_name"),
+        "invoice_number": existing.get("invoice_number"),
+        "invoice_date": _date_to_iso(existing.get("invoice_date")),
+        "due_date": _date_to_iso(existing.get("due_date")),
+        "currency": existing.get("currency") or "USD",
+        "total_amount": _num_to_float(existing.get("total_amount")),
+        "status": existing.get("status") or "Ready for Review",
+        "match_type": existing.get("match_type") or "file_hash",
+    }
+
+
+def _raise_duplicate_invoice_conflict(existing: Dict[str, Any]) -> None:
+    info = _build_existing_invoice_payload(existing)
+    vendor = info["vendor_name"] or "this vendor"
+    inv_num = info["invoice_number"]
+    if info["match_type"] == "file_hash" and not inv_num:
+        summary = (
+            f"This exact invoice file ({info['file_name']}) is already in your Audit Queue."
+        )
+    elif inv_num:
+        summary = (
+            f"An invoice from {vendor} with invoice number {inv_num} "
+            "is already in your Audit Queue."
+        )
+    else:
+        summary = f"An identical invoice from {vendor} is already in your Audit Queue."
+
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "code": "DUPLICATE_INVOICE",
+            "title": "Invoice Already Exists",
+            "message": summary,
+            "existing_invoice": info,
+        },
+    )
 
 
 def _map_status_to_db(status: Optional[str], checks: Optional[List[Any]] = None) -> str:
@@ -125,10 +174,25 @@ def _persist_verification_results(sb: Any, invoice_id: str, checks: List[Any]) -
     sb.table("verification_results").insert(rows).execute()
 
 
+def _cleanup_storage_best_effort(sb: Any, storage_path: Optional[str]) -> None:
+    if not storage_path:
+        return
+    try:
+        settings = get_settings()
+        sb.storage.from_(settings.SUPABASE_INVOICES_BUCKET).remove([storage_path])
+    except Exception:
+        pass
+
+
 def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetailResponse:
-    """Validate, store, OCR/parse, extract with grounding, verify, and save an invoice."""
+    """Validate, block exact duplicates before storage/DB writes, extract, verify, and save."""
     validated = validate_uploaded_file(file_name, file_bytes)
     sb = get_supabase_client()
+
+    # Fast pre-check on SHA-256 hash BEFORE OCR, LLM, or Supabase Storage upload
+    existing_by_hash = find_exact_duplicate_invoice(sb, file_hash=validated.file_hash)
+    if existing_by_hash:
+        _raise_duplicate_invoice_conflict(existing_by_hash)
 
     processed = process_document(validated.file_bytes, validated.mime_type)
     if not processed.has_usable_text:
@@ -143,14 +207,6 @@ def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetai
             status_code=502,
             detail=extract_err or "AI extraction failed.",
         )
-
-    invoice_id = str(uuid.uuid4())
-    storage_path = upload_invoice_file(
-        invoice_id=invoice_id,
-        file_name=validated.file_name,
-        file_bytes=validated.file_bytes,
-        mime_type=validated.mime_type,
-    )
 
     raw_discount = _num_to_float(extracted.discount_amount.value)
     normalized_discount = abs(raw_discount) if raw_discount is not None else None
@@ -205,16 +261,7 @@ def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetai
         for item in extracted.line_items
     ]
 
-    verification = run_invoice_verification(
-        invoice_id=invoice_id,
-        file_hash=validated.file_hash,
-        invoice_data={**header_fields, "raw_text": processed.raw_text},
-        line_items=line_item_dicts,
-        unverified_fields=unverified_fields,
-    )
-
-    db_status = _map_status_to_db(verification.overall_status, verification.checks)
-
+    invoice_id = str(uuid.uuid4())
     field_sources = {
         name: {
             "source_quote": field.source_text,
@@ -237,20 +284,63 @@ def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetai
         ],
     }
 
-    invoice_row = {
-        "id": invoice_id,
-        "file_name": validated.file_name,
-        "file_path": storage_path,
-        "file_hash": validated.file_hash,
-        "mime_type": validated.mime_type,
-        "extraction_method": processed.extraction_method,
-        "raw_text": processed.raw_text,
-        "extracted_fields": extracted_fields_meta,
-        "field_sources": field_sources,
-        "status": db_status,
-        **_serialize_header_for_db(header_fields),
-    }
-    sb.table("invoices").insert(invoice_row).execute()
+    # Atomic duplicate check + Storage upload + DB insert to prevent concurrent duplicate races
+    with _INVOICE_INGEST_LOCK:
+        existing_match = find_exact_duplicate_invoice(
+            sb,
+            file_hash=validated.file_hash,
+            vendor_name=header_fields["vendor_name"],
+            invoice_number=header_fields["invoice_number"],
+        )
+        if existing_match:
+            _raise_duplicate_invoice_conflict(existing_match)
+
+        verification = run_invoice_verification(
+            invoice_id=invoice_id,
+            file_hash=validated.file_hash,
+            invoice_data={**header_fields, "raw_text": processed.raw_text},
+            line_items=line_item_dicts,
+            unverified_fields=unverified_fields,
+        )
+
+        db_status = _map_status_to_db(verification.overall_status, verification.checks)
+
+        storage_path = upload_invoice_file(
+            invoice_id=invoice_id,
+            file_name=validated.file_name,
+            file_bytes=validated.file_bytes,
+            mime_type=validated.mime_type,
+        )
+
+        invoice_row = {
+            "id": invoice_id,
+            "file_name": validated.file_name,
+            "file_path": storage_path,
+            "file_hash": validated.file_hash,
+            "mime_type": validated.mime_type,
+            "extraction_method": processed.extraction_method,
+            "raw_text": processed.raw_text,
+            "extracted_fields": extracted_fields_meta,
+            "field_sources": field_sources,
+            "status": db_status,
+            **_serialize_header_for_db(header_fields),
+        }
+
+        try:
+            sb.table("invoices").insert(invoice_row).execute()
+        except Exception as exc:
+            _cleanup_storage_best_effort(sb, storage_path)
+            err_msg = str(exc).lower()
+            if "23505" in err_msg or "duplicate key" in err_msg or "unique" in err_msg:
+                concurrent_match = find_exact_duplicate_invoice(
+                    sb,
+                    file_hash=validated.file_hash,
+                    vendor_name=header_fields["vendor_name"],
+                    invoice_number=header_fields["invoice_number"],
+                )
+                if concurrent_match:
+                    _raise_duplicate_invoice_conflict(concurrent_match)
+            raise
 
     if line_item_dicts:
         db_items = [
@@ -464,44 +554,59 @@ def apply_human_review(invoice_id: str, payload: HumanReviewRequest) -> InvoiceD
         if not payload.override_critical:
             raise HTTPException(
                 status_code=409,
-                detail=(
-                    "A previously Rejected invoice cannot be directly Approved. "
-                    "Reopen it to 'Ready for Review' / 'Needs Attention' with reviewer_notes first, "
-                    "or provide override_critical=True with an override_reason."
-                ),
+                detail={
+                    "code": "REJECTED_REAPPROVAL_BLOCKED",
+                    "title": "Re-Approval Blocked",
+                    "message": (
+                        "A previously Rejected invoice cannot be directly Approved. "
+                        "Reopen it to 'Ready for Review' with reviewer notes first, or use a Policy Override."
+                    ),
+                    "failing_checks": [],
+                },
             )
         reason_clean = (payload.override_reason or "").strip()
         if len(reason_clean) < 5:
             raise HTTPException(
                 status_code=422,
-                detail="Re-approving a Rejected invoice via override requires an override_reason of at least 5 characters.",
+                detail="Re-approving a Rejected invoice via override requires an override reason of at least 5 characters.",
             )
 
     if current_status == "Rejected" and requested_db_status in ("Ready for Review", "Needs Attention"):
         if not (payload.reviewer_notes or "").strip():
             raise HTTPException(
                 status_code=422,
-                detail="Reopening a Rejected invoice requires a non-empty reviewer_notes explanation.",
+                detail="Reopening a Rejected invoice requires reviewer audit notes explaining why it is being reopened.",
             )
 
     override_applied = False
     if requested_db_status == "Approved" and critical_failures:
         if not payload.override_critical:
-            failure_summary = "; ".join(
-                f"{c.check_name}: {c.message}" for c in critical_failures
-            )
+            failing_checks_payload = [
+                {
+                    "check_name": c.check_name,
+                    "title": CHECK_LABELS.get(
+                        c.check_name, c.check_name.replace("_", " ").title()
+                    ),
+                    "severity": _map_severity_to_db(c.status),
+                    "message": c.message,
+                    "details": c.details,
+                }
+                for c in critical_failures
+            ]
             raise HTTPException(
                 status_code=409,
-                detail=(
-                    "Cannot approve invoice with unresolved critical verification failures. "
-                    f"Failing checks: {failure_summary}"
-                ),
+                detail={
+                    "code": "APPROVAL_BLOCKED",
+                    "title": "Approval Blocked",
+                    "message": "This invoice cannot be approved yet because some verification checks have failed.",
+                    "failing_checks": failing_checks_payload,
+                },
             )
         reason_clean = (payload.override_reason or "").strip()
         if len(reason_clean) < 5:
             raise HTTPException(
                 status_code=422,
-                detail="Overriding critical verification failures requires an override_reason of at least 5 characters.",
+                detail="Overriding critical verification failures requires an override justification of at least 5 characters.",
             )
         override_applied = True
     elif current_status == "Rejected" and requested_db_status == "Approved" and payload.override_critical:

@@ -16,6 +16,7 @@ def _mock_supabase_no_dups():
     table.eq.return_value = table
     table.ilike.return_value = table
     table.neq.return_value = table
+    table.order.return_value = table
     table.limit.return_value = table
     table.execute.return_value = MagicMock(data=[])
     sb.table.return_value = table

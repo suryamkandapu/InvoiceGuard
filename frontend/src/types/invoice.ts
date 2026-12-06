@@ -101,6 +101,27 @@ export interface HumanReviewPayload {
   line_items?: InvoiceLineItem[];
 }
 
+export interface DuplicateInvoiceInfo {
+  id: string;
+  file_name: string | null;
+  vendor_name: string | null;
+  invoice_number: string | null;
+  invoice_date: string | null;
+  due_date?: string | null;
+  currency: string;
+  total_amount: number | null;
+  status: InvoiceStatus;
+  match_type?: "file_hash" | "vendor_invoice_number" | string;
+}
+
+export interface FailingCheckItem {
+  check_name: string;
+  title: string;
+  severity: CheckSeverity;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
 export type ReferenceDocType =
   | "contract"
   | "purchase_order"

@@ -1,4 +1,6 @@
 import type {
+  DuplicateInvoiceInfo,
+  FailingCheckItem,
   HumanReviewPayload,
   InvoiceDetail,
   InvoiceSummary,
@@ -14,31 +16,161 @@ const API_BASE =
 export class ApiError extends Error {
   status: number;
   detail: string;
+  code?: string;
+  title?: string;
+  existingInvoice?: DuplicateInvoiceInfo;
+  failingChecks?: FailingCheckItem[];
 
-  constructor(status: number, detail: string) {
+  constructor(
+    status: number,
+    detail: string,
+    extras?: {
+      code?: string;
+      title?: string;
+      existingInvoice?: DuplicateInvoiceInfo;
+      failingChecks?: FailingCheckItem[];
+    }
+  ) {
     super(detail);
     this.status = status;
     this.detail = detail;
+    this.code = extras?.code;
+    this.title = extras?.title;
+    this.existingInvoice = extras?.existingInvoice;
+    this.failingChecks = extras?.failingChecks;
   }
+}
+
+export function getFriendlyErrorSummary(err: unknown): {
+  title: string;
+  message: string;
+  severity: "warning" | "error";
+} {
+  if (err instanceof ApiError) {
+    if (err.status === 409) {
+      return {
+        title: err.title || "Action Blocked",
+        message: err.detail,
+        severity: "warning",
+      };
+    }
+    if (err.status === 422) {
+      return {
+        title: "Validation Issue",
+        message: err.detail,
+        severity: "warning",
+      };
+    }
+    if (err.status === 400) {
+      return {
+        title: "Invalid Request",
+        message: err.detail,
+        severity: "warning",
+      };
+    }
+    if (err.status === 404) {
+      return {
+        title: "Record Not Found",
+        message: "The requested invoice record could not be found. It may have been removed.",
+        severity: "warning",
+      };
+    }
+    if (err.status === 502) {
+      return {
+        title: "Extraction Service Unavailable",
+        message:
+          "The document extraction service was temporarily unable to process this file. Please try again in a moment.",
+        severity: "error",
+      };
+    }
+    if (err.status >= 500) {
+      return {
+        title: "Unable to Complete Request",
+        message:
+          "Something went wrong while processing your request. Please try again.",
+        severity: "error",
+      };
+    }
+    return {
+      title: err.title || "Request Could Not Be Completed",
+      message: err.detail,
+      severity: "warning",
+    };
+  }
+
+  return {
+    title: "Connection Issue",
+    message:
+      "Something went wrong while communicating with InvoiceGuard. Please verify the service is running and try again.",
+    severity: "error",
+  };
+}
+
+function sanitizeServerMessage(status: number, raw: string): string {
+  const cleaned = raw.trim();
+  if (!cleaned) {
+    if (status === 400) return "The submitted request or file format was invalid.";
+    if (status === 422) return "One or more fields could not be validated.";
+    return "Something went wrong while processing your request. Please try again.";
+  }
+  if (status >= 500) {
+    return "Something went wrong while processing your request. Please try again.";
+  }
+  return cleaned;
 }
 
 async function handleResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    let detail = `Request failed with status ${res.status}`;
+    let detail = sanitizeServerMessage(res.status, "");
+    let code: string | undefined;
+    let title: string | undefined;
+    let existingInvoice: DuplicateInvoiceInfo | undefined;
+    let failingChecks: FailingCheckItem[] | undefined;
+
     try {
       const body = await res.json();
-      if (typeof body?.detail === "string") {
-        detail = body.detail;
-      } else if (Array.isArray(body?.detail)) {
-        detail = body.detail
-          .map((d: { msg?: string }) => d.msg || JSON.stringify(d))
+      const rawDetail = body?.detail;
+
+      if (rawDetail && typeof rawDetail === "object" && !Array.isArray(rawDetail)) {
+        code = typeof rawDetail.code === "string" ? rawDetail.code : undefined;
+        title = typeof rawDetail.title === "string" ? rawDetail.title : undefined;
+        detail = sanitizeServerMessage(
+          res.status,
+          typeof rawDetail.message === "string" ? rawDetail.message : detail
+        );
+        if (rawDetail.existing_invoice && typeof rawDetail.existing_invoice === "object") {
+          existingInvoice = rawDetail.existing_invoice as DuplicateInvoiceInfo;
+        }
+        if (Array.isArray(rawDetail.failing_checks)) {
+          failingChecks = rawDetail.failing_checks as FailingCheckItem[];
+        }
+      } else if (typeof rawDetail === "string") {
+        detail = sanitizeServerMessage(res.status, rawDetail);
+      } else if (Array.isArray(rawDetail)) {
+        const humanFields = rawDetail
+          .map((d: { loc?: unknown[]; msg?: string }) => {
+            const field = Array.isArray(d.loc)
+              ? String(d.loc[d.loc.length - 1] || "")
+                  .replace(/_/g, " ")
+                  .trim()
+              : "";
+            const msg = (d.msg || "Invalid value").replace(/^Value error,\s*/i, "");
+            return field && field !== "body" ? `${field}: ${msg}` : msg;
+          })
           .join("; ");
+        detail = sanitizeServerMessage(res.status, humanFields);
       }
     } catch {
       const text = await res.text().catch(() => "");
-      if (text) detail = text;
+      detail = sanitizeServerMessage(res.status, text);
     }
-    throw new ApiError(res.status, detail);
+
+    throw new ApiError(res.status, detail, {
+      code,
+      title,
+      existingInvoice,
+      failingChecks,
+    });
   }
   return res.json() as Promise<T>;
 }

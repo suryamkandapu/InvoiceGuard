@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Calculator,
@@ -20,12 +20,18 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import { ApiError, submitInvoiceReview } from "@/lib/api";
+import {
+  ApiError,
+  getFriendlyErrorSummary,
+  submitInvoiceReview,
+} from "@/lib/api";
 import type {
+  FailingCheckItem,
   HumanReviewPayload,
   InvoiceDetail,
   InvoiceLineItem,
 } from "@/types/invoice";
+import { ApprovalBlockedModal, FriendlyNoticeModal } from "./AuditDialogs";
 import { InvoiceStatusBadge, SeverityPill } from "./StatusBadge";
 
 interface AuditWorkspaceProps {
@@ -60,6 +66,13 @@ export function AuditWorkspace({
   );
   const [copiedText, setCopiedText] = useState(false);
 
+  // Refs for focusing relevant sections/fields from ApprovalBlockedModal
+  const ledgerSectionRef = useRef<HTMLElement>(null);
+  const overrideSectionRef = useRef<HTMLDivElement>(null);
+  const totalInputRef = useRef<HTMLInputElement>(null);
+  const subtotalInputRef = useRef<HTMLInputElement>(null);
+  const dueDateInputRef = useRef<HTMLInputElement>(null);
+
   // Editable header fields
   const [vendorName, setVendorName] = useState("");
   const [vendorTaxId, setVendorTaxId] = useState("");
@@ -81,8 +94,32 @@ export function AuditWorkspace({
   const [submittingAction, setSubmittingAction] = useState<
     "save" | "approve" | "reject" | "reopen" | null
   >(null);
-  const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
+
+  // Friendly Modal States (replaces raw red error banners)
+  const [blockedModal, setBlockedModal] = useState<{
+    open: boolean;
+    title: string;
+    message: string;
+    failingChecks: FailingCheckItem[];
+  }>({
+    open: false,
+    title: "Approval Blocked",
+    message: "",
+    failingChecks: [],
+  });
+
+  const [noticeModal, setNoticeModal] = useState<{
+    open: boolean;
+    title: string;
+    message: string;
+    severity: "warning" | "error";
+  }>({
+    open: false,
+    title: "",
+    message: "",
+    severity: "warning",
+  });
 
   const submitting = submittingAction !== null;
 
@@ -119,8 +156,9 @@ export function AuditWorkspace({
     );
     setShowOverridePanel(false);
     setOverrideReason("");
-    setBannerError(null);
     setBannerSuccess(null);
+    setBlockedModal((prev) => ({ ...prev, open: false }));
+    setNoticeModal((prev) => ({ ...prev, open: false }));
   }, [invoice]);
 
   const criticalChecks = useMemo(
@@ -209,6 +247,32 @@ export function AuditWorkspace({
     };
   }
 
+  function handleReviewFromBlockedModal(firstCheckName?: string) {
+    setBlockedModal((prev) => ({ ...prev, open: false }));
+    setTimeout(() => {
+      if (firstCheckName === "grand_total_math" && totalInputRef.current) {
+        totalInputRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+        totalInputRef.current.focus();
+      } else if (firstCheckName === "subtotal_math" && subtotalInputRef.current) {
+        subtotalInputRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+        subtotalInputRef.current.focus();
+      } else if (firstCheckName === "date_order" && dueDateInputRef.current) {
+        dueDateInputRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+        dueDateInputRef.current.focus();
+      } else {
+        ledgerSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    }, 60);
+  }
+
+  function handleRequestOverrideFromBlockedModal() {
+    setBlockedModal((prev) => ({ ...prev, open: false }));
+    setShowOverridePanel(true);
+    setTimeout(() => {
+      overrideSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 60);
+  }
+
   async function handleAction(
     targetStatus?: string,
     overrideCritical = false
@@ -226,7 +290,6 @@ export function AuditWorkspace({
         : "save";
 
     setSubmittingAction(actionKey);
-    setBannerError(null);
     setBannerSuccess(null);
     try {
       const updated = await submitInvoiceReview(
@@ -247,10 +310,27 @@ export function AuditWorkspace({
           : "Field edits saved and deterministic verification re-executed."
       );
     } catch (err) {
-      if (err instanceof ApiError) {
-        setBannerError(err.detail);
+      if (
+        err instanceof ApiError &&
+        err.status === 409 &&
+        (err.code === "APPROVAL_BLOCKED" ||
+          err.code === "REJECTED_REAPPROVAL_BLOCKED" ||
+          (err.failingChecks && err.failingChecks.length > 0))
+      ) {
+        setBlockedModal({
+          open: true,
+          title: err.title || "Approval Blocked",
+          message: err.detail,
+          failingChecks: err.failingChecks || [],
+        });
       } else {
-        setBannerError("Unexpected error communicating with InvoiceGuard API.");
+        const friendly = getFriendlyErrorSummary(err);
+        setNoticeModal({
+          open: true,
+          title: friendly.title,
+          message: friendly.message,
+          severity: friendly.severity,
+        });
       }
     } finally {
       setSubmittingAction(null);
@@ -411,19 +491,7 @@ export function AuditWorkspace({
         </div>
       </div>
 
-      {/* Feedback Banners */}
-      {bannerError && (
-        <div className="flex items-start gap-3 rounded-xl border border-red-300 bg-red-50/95 p-4 text-xs text-red-950 shadow-xs">
-          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-700" />
-          <div>
-            <p className="font-semibold">
-              Server Guardrail Blocked State Transition
-            </p>
-            <p className="mt-0.5 leading-relaxed text-red-900">{bannerError}</p>
-          </div>
-        </div>
-      )}
-
+      {/* Non-blocking Success Notification */}
       {bannerSuccess && (
         <div className="flex items-center gap-2.5 rounded-xl border border-emerald-300 bg-emerald-50/95 px-4 py-3 text-xs font-medium text-emerald-950 shadow-xs">
           <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
@@ -591,7 +659,10 @@ export function AuditWorkspace({
         {/* RIGHT PANE: Deterministic Verification + Audit Form (7 cols) */}
         <div className="flex flex-col gap-5 xl:col-span-7">
           {/* 1. Deterministic Verification Ledger */}
-          <section className="rounded-xl border border-stone-200/90 bg-white p-4.5 shadow-xs">
+          <section
+            ref={ledgerSectionRef}
+            className="rounded-xl border border-stone-200/90 bg-white p-4.5 shadow-xs"
+          >
             <div className="flex items-center justify-between border-b border-stone-100 pb-3">
               <div>
                 <h3 className="font-serif text-base font-medium text-[#141413]">
@@ -757,6 +828,7 @@ export function AuditWorkspace({
                   {renderSourceTag("due_date")}
                 </div>
                 <input
+                  ref={dueDateInputRef}
                   type="date"
                   value={dueDate}
                   onChange={(e) => setDueDate(e.target.value)}
@@ -787,6 +859,7 @@ export function AuditWorkspace({
                   {renderSourceTag("subtotal")}
                 </div>
                 <input
+                  ref={subtotalInputRef}
                   type="number"
                   step="0.01"
                   value={subtotal}
@@ -835,6 +908,7 @@ export function AuditWorkspace({
                   {renderSourceTag("total_amount")}
                 </div>
                 <input
+                  ref={totalInputRef}
                   type="number"
                   step="0.01"
                   value={totalAmount}
@@ -1010,7 +1084,10 @@ export function AuditWorkspace({
 
             {/* Guardrail Callout when critical checks remain unresolved */}
             {criticalChecks.length > 0 && !isApproved && (
-              <div className="mt-3.5 rounded-xl border border-amber-300 bg-amber-50/90 p-3.5 text-xs text-amber-950">
+              <div
+                ref={overrideSectionRef}
+                className="mt-3.5 rounded-xl border border-amber-300 bg-amber-50/90 p-3.5 text-xs text-amber-950"
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 font-semibold">
                     <Lock className="h-3.5 w-3.5 text-amber-700" />
@@ -1168,6 +1245,26 @@ export function AuditWorkspace({
           </section>
         </div>
       </div>
+
+      {/* Friendly Approval Blocked Modal */}
+      <ApprovalBlockedModal
+        open={blockedModal.open}
+        title={blockedModal.title}
+        message={blockedModal.message}
+        failingChecks={blockedModal.failingChecks}
+        onClose={() => setBlockedModal((prev) => ({ ...prev, open: false }))}
+        onReviewInvoice={handleReviewFromBlockedModal}
+        onRequestOverride={handleRequestOverrideFromBlockedModal}
+      />
+
+      {/* Friendly Validation / Error Notice Modal */}
+      <FriendlyNoticeModal
+        open={noticeModal.open}
+        title={noticeModal.title}
+        message={noticeModal.message}
+        severity={noticeModal.severity}
+        onClose={() => setNoticeModal((prev) => ({ ...prev, open: false }))}
+      />
     </div>
   );
 }

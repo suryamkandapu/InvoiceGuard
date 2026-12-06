@@ -1,11 +1,23 @@
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 from app.database.supabase_client import get_supabase_client
 
 TOLERANCE = Decimal("0.02")
+
+CHECK_LABELS: Dict[str, str] = {
+    "required_fields": "Mandatory Fields Verification",
+    "source_verification": "Source Document Grounding",
+    "line_item_math": "Line Item Arithmetic",
+    "subtotal_math": "Subtotal Reconciliation",
+    "discount_extraction": "Discount Extraction Audit",
+    "grand_total_math": "Grand Total Verification",
+    "date_order": "Invoice & Due Date Sequence",
+    "duplicate_check": "Duplicate Invoice Check",
+    "fuzzy_duplicate_check": "Similar Invoice Notice",
+}
 
 
 @dataclass
@@ -40,6 +52,126 @@ def _to_date(val: Any) -> Optional[date]:
         return date.fromisoformat(str(val)[:10])
     except Exception:
         return None
+
+
+def normalize_lookup_key(val: Optional[str]) -> Optional[str]:
+    if not val:
+        return None
+    cleaned = re.sub(r"[^a-z0-9]", "", val.lower())
+    return cleaned or None
+
+
+def find_exact_duplicate_invoice(
+    sb: Any,
+    *,
+    file_hash: Optional[str] = None,
+    vendor_name: Optional[str] = None,
+    invoice_number: Optional[str] = None,
+    exclude_invoice_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Look up an existing exact duplicate invoice by:
+      1. Exact SHA-256 file_hash
+      2. Same normalized vendor name + normalized invoice number
+    Returns the matching invoice row dict (with match_type attached) or None.
+    """
+    select_cols = (
+        "id, file_name, vendor_name, invoice_number, invoice_date, due_date, "
+        "currency, total_amount, status, created_at"
+    )
+
+    if file_hash:
+        q = sb.table("invoices").select(select_cols).eq("file_hash", file_hash)
+        if exclude_invoice_id:
+            q = q.neq("id", exclude_invoice_id)
+        res = q.order("created_at", desc=False).limit(1).execute()
+        if res.data:
+            row = dict(res.data[0])
+            row["match_type"] = "file_hash"
+            return row
+
+    norm_vendor = normalize_lookup_key(vendor_name)
+    norm_inv = normalize_lookup_key(invoice_number)
+    if norm_vendor and norm_inv:
+        q = (
+            sb.table("invoices")
+            .select(select_cols)
+            .eq("normalized_vendor_name", norm_vendor)
+            .eq("normalized_invoice_number", norm_inv)
+        )
+        if exclude_invoice_id:
+            q = q.neq("id", exclude_invoice_id)
+        res = q.order("created_at", desc=False).limit(1).execute()
+        if res.data:
+            row = dict(res.data[0])
+            row["match_type"] = "vendor_invoice_number"
+            return row
+
+        # Fallback case-insensitive match if legacy rows lack normalized columns
+        q_ilike = (
+            sb.table("invoices")
+            .select(select_cols)
+            .ilike("vendor_name", (vendor_name or "").strip())
+            .ilike("invoice_number", (invoice_number or "").strip())
+        )
+        if exclude_invoice_id:
+            q_ilike = q_ilike.neq("id", exclude_invoice_id)
+        res_ilike = q_ilike.order("created_at", desc=False).limit(1).execute()
+        if res_ilike.data:
+            row = dict(res_ilike.data[0])
+            row["match_type"] = "vendor_invoice_number"
+            return row
+
+    return None
+
+
+def find_fuzzy_similar_invoice(
+    sb: Any,
+    *,
+    vendor_name: Optional[str],
+    invoice_number: Optional[str],
+    invoice_date: Optional[date],
+    total_amount: Optional[Decimal],
+    exclude_invoice_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Detect non-exact similar invoices (same normalized vendor + identical total amount +
+    invoice date within 7 days, but a DIFFERENT invoice number) so reviewers get a
+    non-blocking warning rather than an upload block.
+    """
+    norm_vendor = normalize_lookup_key(vendor_name)
+    norm_inv = normalize_lookup_key(invoice_number)
+    if not norm_vendor or total_amount is None or invoice_date is None:
+        return None
+
+    q = (
+        sb.table("invoices")
+        .select(
+            "id, file_name, vendor_name, invoice_number, normalized_invoice_number, "
+            "invoice_date, currency, total_amount, status"
+        )
+        .eq("normalized_vendor_name", norm_vendor)
+    )
+    if exclude_invoice_id:
+        q = q.neq("id", exclude_invoice_id)
+
+    res = q.limit(20).execute()
+    for candidate in res.data or []:
+        cand_norm_inv = candidate.get("normalized_invoice_number") or normalize_lookup_key(
+            candidate.get("invoice_number")
+        )
+        if norm_inv and cand_norm_inv and norm_inv == cand_norm_inv:
+            continue
+
+        cand_total = _to_decimal(candidate.get("total_amount"))
+        cand_date = _to_date(candidate.get("invoice_date"))
+        if cand_total is None or cand_date is None:
+            continue
+
+        if abs(cand_total - total_amount) <= TOLERANCE and abs(cand_date - invoice_date) <= timedelta(days=7):
+            return dict(candidate)
+
+    return None
 
 
 def run_invoice_verification(
@@ -264,50 +396,35 @@ def run_invoice_verification(
                 )
             )
 
-    # 7. Duplicate Detection (Exact File Hash & Vendor+Invoice#)
+    # 7. Exact & Fuzzy Duplicate Detection
     sb = get_supabase_client()
-    dup_by_hash = (
-        sb.table("invoices")
-        .select("id, file_name, invoice_number, vendor_name")
-        .eq("file_hash", file_hash)
-        .neq("id", invoice_id)
-        .limit(1)
-        .execute()
+    exact_match = find_exact_duplicate_invoice(
+        sb,
+        file_hash=file_hash,
+        vendor_name=vendor_name,
+        invoice_number=invoice_number,
+        exclude_invoice_id=invoice_id,
     )
 
-    dup_by_number = None
-    if vendor_name and invoice_number:
-        dup_by_number = (
-            sb.table("invoices")
-            .select("id, file_name, invoice_number, vendor_name")
-            .ilike("vendor_name", vendor_name)
-            .ilike("invoice_number", invoice_number)
-            .neq("id", invoice_id)
-            .limit(1)
-            .execute()
-        )
-
-    if dup_by_hash.data:
-        match = dup_by_hash.data[0]
-        checks.append(
-            VerificationCheck(
-                check_name="duplicate_check",
-                status="fail",
-                message=f"Exact duplicate file already uploaded as '{match['file_name']}'.",
-                details={"duplicate_invoice_id": match["id"], "match_type": "file_hash"},
+    if exact_match:
+        match_type = exact_match.get("match_type", "vendor_invoice_number")
+        msg = (
+            f"Exact duplicate file already uploaded as '{exact_match.get('file_name') or 'existing record'}'."
+            if match_type == "file_hash"
+            else (
+                f"Duplicate invoice: '{invoice_number}' from '{vendor_name}' "
+                f"already exists ({exact_match.get('file_name') or 'existing record'})."
             )
         )
-    elif dup_by_number and dup_by_number.data:
-        match = dup_by_number.data[0]
         checks.append(
             VerificationCheck(
                 check_name="duplicate_check",
                 status="fail",
-                message=(
-                    f"Potential duplicate invoice: '{invoice_number}' from '{vendor_name}' "
-                    f"already exists ({match['file_name']})."
-                ),
-                details={"duplicate_invoice_id": match["id"], "match_type": "vendor_invoice_number"},
+                message=msg,
+                details={
+                    "duplicate_invoice_id": exact_match["id"],
+                    "match_type": match_type,
+                },
             )
         )
     else:
@@ -319,6 +436,32 @@ def run_invoice_verification(
                 details={},
             )
         )
+
+        similar_match = find_fuzzy_similar_invoice(
+            sb,
+            vendor_name=vendor_name,
+            invoice_number=invoice_number,
+            invoice_date=invoice_date,
+            total_amount=total_amount,
+            exclude_invoice_id=invoice_id,
+        )
+        if similar_match:
+            checks.append(
+                VerificationCheck(
+                    check_name="fuzzy_duplicate_check",
+                    status="warning",
+                    message=(
+                        f"Similar invoice found from '{similar_match.get('vendor_name')}' "
+                        f"(#{similar_match.get('invoice_number') or 'N/A'}, "
+                        f"{similar_match.get('currency') or 'USD'} {similar_match.get('total_amount')}). "
+                        "Allowed with a different invoice number—verify it is not a rebilling."
+                    ),
+                    details={
+                        "related_invoice_id": similar_match["id"],
+                        "match_type": "fuzzy_vendor_amount_date",
+                    },
+                )
+            )
 
     # Compute overall status
     statuses = {c.status for c in checks}
