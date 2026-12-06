@@ -1,4 +1,5 @@
 import re
+from typing import Optional
 from fastapi import HTTPException
 from app.config import get_settings
 from app.database.supabase_client import get_supabase_client
@@ -33,6 +34,20 @@ def upload_invoice_file(
             status_code=500,
             detail=f"Failed to upload invoice to Supabase Storage: {exc}",
         ) from exc
+
+
+def create_signed_invoice_url(storage_path: str, expires_in: int = 3600) -> Optional[str]:
+    settings = get_settings()
+    sb = get_supabase_client()
+    try:
+        res = sb.storage.from_(settings.SUPABASE_INVOICES_BUCKET).create_signed_url(
+            storage_path, expires_in
+        )
+        if isinstance(res, dict):
+            return res.get("signedURL") or res.get("signedUrl")
+        return None
+    except Exception:
+        return None
 
 
 def download_invoice_file(storage_path: str) -> bytes:

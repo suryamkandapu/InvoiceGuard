@@ -1,0 +1,621 @@
+import re
+import uuid
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from typing import Any, Dict, List, Optional
+from fastapi import HTTPException
+from app.config import get_settings
+from app.database.supabase_client import get_supabase_client
+from app.schemas.invoice import HumanReviewRequest, InvoiceDetailResponse
+from app.services.document_processor import process_document
+from app.services.llm_extractor import extract_invoice_data
+from app.services.storage_service import create_signed_invoice_url, upload_invoice_file
+from app.services.verification_engine import run_invoice_verification
+from app.utils.file_validator import validate_uploaded_file
+
+
+def _num_to_float(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    if isinstance(val, Decimal):
+        return float(val)
+    try:
+        return float(val)
+    except Exception:
+        return None
+
+
+def _date_to_iso(val: Any) -> Optional[str]:
+    if val is None or val == "":
+        return None
+    if isinstance(val, date):
+        return val.isoformat()
+    return str(val)[:10]
+
+
+def _normalize_key(val: Optional[str]) -> Optional[str]:
+    if not val:
+        return None
+    cleaned = re.sub(r"[^a-z0-9]", "", val.lower())
+    return cleaned or None
+
+
+def _map_status_to_db(status: Optional[str], checks: Optional[List[Any]] = None) -> str:
+    if not status:
+        return "Ready for Review"
+    s = status.strip()
+    valid_db = {
+        "Processing",
+        "Ready for Review",
+        "Needs Attention",
+        "Potential Duplicate",
+        "Approved",
+        "Rejected",
+    }
+    if s in valid_db:
+        return s
+
+    lower = s.lower()
+    if lower in ("approved", "approve"):
+        return "Approved"
+    if lower in ("rejected", "reject"):
+        return "Rejected"
+    if lower in ("potential duplicate", "duplicate"):
+        return "Potential Duplicate"
+    if lower in ("flagged", "fail"):
+        if checks and any(
+            "duplicate" in getattr(c, "check_name", "").lower()
+            and getattr(c, "status", "") == "fail"
+            for c in checks
+        ):
+            return "Potential Duplicate"
+        return "Needs Attention"
+    if lower in ("needs_attention", "needs attention", "warning"):
+        return "Needs Attention"
+    if lower in ("verified", "ready_for_review", "ready for review", "needs_review", "needs review", "pass"):
+        return "Ready for Review"
+    return "Ready for Review"
+
+
+def _map_severity_to_db(status: str) -> str:
+    lower = (status or "").lower()
+    if lower in ("fail", "critical"):
+        return "critical"
+    if lower == "warning":
+        return "warning"
+    return "pass"
+
+
+def _serialize_header_for_db(data: Dict[str, Any]) -> Dict[str, Any]:
+    vendor = data.get("vendor_name")
+    inv_num = data.get("invoice_number")
+    return {
+        "vendor_name": vendor,
+        "invoice_number": inv_num,
+        "normalized_vendor_name": _normalize_key(vendor),
+        "normalized_invoice_number": _normalize_key(inv_num),
+        "invoice_date": _date_to_iso(data.get("invoice_date")),
+        "due_date": _date_to_iso(data.get("due_date")),
+        "purchase_order_number": data.get("purchase_order_number"),
+        "currency": data.get("currency") or "USD",
+        "subtotal": _num_to_float(data.get("subtotal")),
+        "tax_amount": _num_to_float(data.get("tax_amount")),
+        "total_amount": _num_to_float(data.get("total_amount")),
+        "amount_due": _num_to_float(data.get("amount_due")),
+    }
+
+
+def _persist_verification_results(sb: Any, invoice_id: str, checks: List[Any]) -> None:
+    sb.table("verification_results").delete().eq("invoice_id", invoice_id).execute()
+    if not checks:
+        return
+    rows = []
+    for c in checks:
+        details = getattr(c, "details", None) or {}
+        related_id = details.get("duplicate_invoice_id") or details.get("related_invoice_id")
+        rows.append(
+            {
+                "invoice_id": invoice_id,
+                "check_name": c.check_name,
+                "severity": _map_severity_to_db(c.status),
+                "message": c.message,
+                "related_invoice_id": related_id,
+            }
+        )
+    sb.table("verification_results").insert(rows).execute()
+
+
+def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetailResponse:
+    """Validate, store, OCR/parse, extract with grounding, verify, and save an invoice."""
+    validated = validate_uploaded_file(file_name, file_bytes)
+    sb = get_supabase_client()
+
+    processed = process_document(validated.file_bytes, validated.mime_type)
+    if not processed.has_usable_text:
+        raise HTTPException(
+            status_code=422,
+            detail="Could not extract readable text from the uploaded invoice.",
+        )
+
+    extracted, extract_err = extract_invoice_data(processed.raw_text)
+    if extract_err or extracted is None:
+        raise HTTPException(
+            status_code=502,
+            detail=extract_err or "AI extraction failed.",
+        )
+
+    invoice_id = str(uuid.uuid4())
+    storage_path = upload_invoice_file(
+        invoice_id=invoice_id,
+        file_name=validated.file_name,
+        file_bytes=validated.file_bytes,
+        mime_type=validated.mime_type,
+    )
+
+    header_fields = {
+        "vendor_name": extracted.vendor_name.value,
+        "vendor_address": extracted.vendor_address.value,
+        "vendor_tax_id": extracted.tax_id.value,
+        "invoice_number": extracted.invoice_number.value,
+        "purchase_order_number": extracted.purchase_order_number.value,
+        "invoice_date": _date_to_iso(extracted.invoice_date.value),
+        "due_date": _date_to_iso(extracted.due_date.value),
+        "currency": extracted.currency.value or "USD",
+        "subtotal": _num_to_float(extracted.subtotal.value),
+        "tax_amount": _num_to_float(extracted.tax_amount.value),
+        "total_amount": _num_to_float(extracted.total_amount.value),
+        "amount_due": _num_to_float(extracted.amount_due.value),
+    }
+
+    sourced_map = {
+        "vendor_name": extracted.vendor_name,
+        "vendor_address": extracted.vendor_address,
+        "vendor_tax_id": extracted.tax_id,
+        "invoice_number": extracted.invoice_number,
+        "purchase_order_number": extracted.purchase_order_number,
+        "invoice_date": extracted.invoice_date,
+        "due_date": extracted.due_date,
+        "currency": extracted.currency,
+        "subtotal": extracted.subtotal,
+        "tax_amount": extracted.tax_amount,
+        "total_amount": extracted.total_amount,
+        "amount_due": extracted.amount_due,
+    }
+    unverified_fields = [
+        name
+        for name, field in sourced_map.items()
+        if field.value is not None and not field.verified
+    ]
+
+    line_item_dicts = [
+        {
+            "description": item.description or "",
+            "quantity": _num_to_float(item.quantity),
+            "unit_price": _num_to_float(item.unit_price),
+            "tax_rate": _num_to_float(item.tax_rate),
+            "line_total": _num_to_float(item.line_total),
+            "source_quote": item.source_text,
+            "verified": item.verified,
+        }
+        for item in extracted.line_items
+    ]
+
+    verification = run_invoice_verification(
+        invoice_id=invoice_id,
+        file_hash=validated.file_hash,
+        invoice_data=header_fields,
+        line_items=line_item_dicts,
+        unverified_fields=unverified_fields,
+    )
+
+    db_status = _map_status_to_db(verification.overall_status, verification.checks)
+
+    field_sources = {
+        name: {
+            "source_quote": field.source_text,
+            "verified": field.verified,
+            "warning": field.warning,
+        }
+        for name, field in sourced_map.items()
+    }
+    extracted_fields_meta = {
+        **header_fields,
+        "page_count": processed.page_count,
+        "unverified_fields": unverified_fields,
+        "line_item_sources": [
+            {
+                "description": item["description"],
+                "source_quote": item["source_quote"],
+                "verified": item["verified"],
+            }
+            for item in line_item_dicts
+        ],
+    }
+
+    invoice_row = {
+        "id": invoice_id,
+        "file_name": validated.file_name,
+        "file_path": storage_path,
+        "file_hash": validated.file_hash,
+        "mime_type": validated.mime_type,
+        "extraction_method": processed.extraction_method,
+        "raw_text": processed.raw_text,
+        "extracted_fields": extracted_fields_meta,
+        "field_sources": field_sources,
+        "status": db_status,
+        **_serialize_header_for_db(header_fields),
+    }
+    sb.table("invoices").insert(invoice_row).execute()
+
+    if line_item_dicts:
+        db_items = [
+            {
+                "invoice_id": invoice_id,
+                "description": item["description"],
+                "quantity": item["quantity"],
+                "unit_price": item["unit_price"],
+                "tax_rate": item["tax_rate"],
+                "line_total": item["line_total"],
+            }
+            for item in line_item_dicts
+        ]
+        sb.table("invoice_line_items").insert(db_items).execute()
+
+    _persist_verification_results(sb, invoice_id, verification.checks)
+    return get_invoice_detail(invoice_id)
+
+
+def list_invoices(status: Optional[str] = None) -> List[Dict[str, Any]]:
+    """List invoices ordered newest first, optionally filtered by status."""
+    sb = get_supabase_client()
+    query = (
+        sb.table("invoices")
+        .select(
+            "id, file_name, vendor_name, invoice_number, purchase_order_number, "
+            "invoice_date, due_date, currency, total_amount, status, created_at, updated_at"
+        )
+        .order("created_at", desc=True)
+    )
+    if status and status.strip():
+        query = query.eq("status", _map_status_to_db(status.strip()))
+    res = query.execute()
+    return res.data or []
+
+
+def get_invoice_detail(invoice_id: str) -> InvoiceDetailResponse:
+    """Return full invoice details, line items, verification results, and signed preview URL."""
+    sb = get_supabase_client()
+    inv_res = sb.table("invoices").select("*").eq("id", invoice_id).limit(1).execute()
+    if not inv_res.data:
+        raise HTTPException(status_code=404, detail="Invoice not found.")
+
+    inv = inv_res.data[0]
+    items_res = (
+        sb.table("invoice_line_items")
+        .select("*")
+        .eq("invoice_id", invoice_id)
+        .execute()
+    )
+    logs_res = (
+        sb.table("verification_results")
+        .select("*")
+        .eq("invoice_id", invoice_id)
+        .order("created_at")
+        .execute()
+    )
+
+    storage_path = inv.get("file_path")
+    file_url = create_signed_invoice_url(storage_path) if storage_path else None
+    extracted_fields = inv.get("extracted_fields") or {}
+    field_sources = inv.get("field_sources") or {}
+
+    verification_logs = [
+        {
+            "id": str(row.get("id", "")),
+            "check_name": row.get("check_name", ""),
+            "status": row.get("severity", "pass"),
+            "severity": row.get("severity", "pass"),
+            "message": row.get("message", ""),
+            "related_invoice_id": row.get("related_invoice_id"),
+            "created_at": str(row.get("created_at", "")),
+        }
+        for row in (logs_res.data or [])
+    ]
+
+    return InvoiceDetailResponse(
+        id=str(inv["id"]),
+        file_name=inv["file_name"],
+        file_url=file_url,
+        mime_type=inv.get("mime_type"),
+        status=inv.get("status", "Ready for Review"),
+        vendor_name=inv.get("vendor_name"),
+        vendor_tax_id=extracted_fields.get("vendor_tax_id"),
+        invoice_number=inv.get("invoice_number"),
+        purchase_order_number=inv.get("purchase_order_number"),
+        invoice_date=str(inv["invoice_date"]) if inv.get("invoice_date") else None,
+        due_date=str(inv["due_date"]) if inv.get("due_date") else None,
+        currency=inv.get("currency") or "USD",
+        subtotal=_num_to_float(inv.get("subtotal")),
+        tax_amount=_num_to_float(inv.get("tax_amount")),
+        discount_amount=_num_to_float(extracted_fields.get("discount_amount")),
+        total_amount=_num_to_float(inv.get("total_amount")),
+        reviewer_notes=extracted_fields.get("reviewer_notes"),
+        reviewed_at=extracted_fields.get("reviewed_at"),
+        extracted_json={
+            "extracted_fields": extracted_fields,
+            "field_sources": field_sources,
+            "raw_text": inv.get("raw_text"),
+            "extraction_method": inv.get("extraction_method"),
+        },
+        line_items=items_res.data or [],
+        verification_logs=verification_logs,
+        created_at=str(inv["created_at"]),
+        updated_at=str(inv["updated_at"] or inv["created_at"]),
+    )
+
+
+def apply_human_review(invoice_id: str, payload: HumanReviewRequest) -> InvoiceDetailResponse:
+    """Apply human field/line-item edits, re-verify deterministically, enforce approval gates, and audit."""
+    sb = get_supabase_client()
+    inv_res = sb.table("invoices").select("*").eq("id", invoice_id).limit(1).execute()
+    if not inv_res.data:
+        raise HTTPException(status_code=404, detail="Invoice not found.")
+
+    inv = inv_res.data[0]
+    current_status = inv.get("status", "Ready for Review")
+    old_extracted_fields: Dict[str, Any] = dict(inv.get("extracted_fields") or {})
+    extracted_fields: Dict[str, Any] = dict(old_extracted_fields)
+    unverified_fields: List[str] = list(extracted_fields.get("unverified_fields") or [])
+
+    updated_header = {
+        "vendor_name": payload.vendor_name if payload.vendor_name is not None else inv.get("vendor_name"),
+        "vendor_tax_id": (
+            payload.vendor_tax_id
+            if payload.vendor_tax_id is not None
+            else extracted_fields.get("vendor_tax_id")
+        ),
+        "invoice_number": payload.invoice_number if payload.invoice_number is not None else inv.get("invoice_number"),
+        "purchase_order_number": (
+            payload.purchase_order_number
+            if payload.purchase_order_number is not None
+            else inv.get("purchase_order_number")
+        ),
+        "invoice_date": payload.invoice_date if payload.invoice_date is not None else inv.get("invoice_date"),
+        "due_date": payload.due_date if payload.due_date is not None else inv.get("due_date"),
+        "currency": payload.currency if payload.currency is not None else inv.get("currency"),
+        "subtotal": payload.subtotal if payload.subtotal is not None else inv.get("subtotal"),
+        "tax_amount": payload.tax_amount if payload.tax_amount is not None else inv.get("tax_amount"),
+        "discount_amount": (
+            payload.discount_amount
+            if payload.discount_amount is not None
+            else extracted_fields.get("discount_amount")
+        ),
+        "total_amount": payload.total_amount if payload.total_amount is not None else inv.get("total_amount"),
+        "amount_due": inv.get("amount_due"),
+    }
+
+    edited_fields = payload.model_dump(
+        exclude={"status", "reviewer_notes", "line_items", "override_critical", "override_reason"},
+        exclude_none=True,
+    )
+    remaining_unverified = [f for f in unverified_fields if f not in edited_fields]
+    extracted_fields["unverified_fields"] = remaining_unverified
+    if payload.vendor_tax_id is not None:
+        extracted_fields["vendor_tax_id"] = payload.vendor_tax_id
+    if payload.discount_amount is not None:
+        extracted_fields["discount_amount"] = payload.discount_amount
+
+    if payload.line_items is not None:
+        new_items = [
+            {
+                "invoice_id": invoice_id,
+                "description": item.description or "",
+                "quantity": _num_to_float(item.quantity),
+                "unit_price": _num_to_float(item.unit_price),
+                "tax_rate": _num_to_float(item.tax_rate),
+                "line_total": _num_to_float(item.line_total),
+            }
+            for item in payload.line_items
+        ]
+        current_items = new_items
+    else:
+        items_res = (
+            sb.table("invoice_line_items")
+            .select("*")
+            .eq("invoice_id", invoice_id)
+            .execute()
+        )
+        current_items = items_res.data or []
+        new_items = None
+
+    # 1. Re-run deterministic verification in memory BEFORE any database write
+    verification = run_invoice_verification(
+        invoice_id=invoice_id,
+        file_hash=inv["file_hash"],
+        invoice_data=updated_header,
+        line_items=current_items,
+        unverified_fields=remaining_unverified,
+    )
+
+    critical_failures = [
+        c for c in verification.checks if _map_severity_to_db(c.status) == "critical"
+    ]
+    requested_db_status = (
+        _map_status_to_db(payload.status, verification.checks) if payload.status else None
+    )
+
+    # 2. Enforce status transition & approval gates BEFORE persisting edits or status
+    if current_status == "Rejected" and requested_db_status == "Approved":
+        if not payload.override_critical:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "A previously Rejected invoice cannot be directly Approved. "
+                    "Reopen it to 'Ready for Review' / 'Needs Attention' with reviewer_notes first, "
+                    "or provide override_critical=True with an override_reason."
+                ),
+            )
+        reason_clean = (payload.override_reason or "").strip()
+        if len(reason_clean) < 5:
+            raise HTTPException(
+                status_code=422,
+                detail="Re-approving a Rejected invoice via override requires an override_reason of at least 5 characters.",
+            )
+
+    if current_status == "Rejected" and requested_db_status in ("Ready for Review", "Needs Attention"):
+        if not (payload.reviewer_notes or "").strip():
+            raise HTTPException(
+                status_code=422,
+                detail="Reopening a Rejected invoice requires a non-empty reviewer_notes explanation.",
+            )
+
+    override_applied = False
+    if requested_db_status == "Approved" and critical_failures:
+        if not payload.override_critical:
+            failure_summary = "; ".join(
+                f"{c.check_name}: {c.message}" for c in critical_failures
+            )
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Cannot approve invoice with unresolved critical verification failures. "
+                    f"Failing checks: {failure_summary}"
+                ),
+            )
+        reason_clean = (payload.override_reason or "").strip()
+        if len(reason_clean) < 5:
+            raise HTTPException(
+                status_code=422,
+                detail="Overriding critical verification failures requires an override_reason of at least 5 characters.",
+            )
+        override_applied = True
+    elif current_status == "Rejected" and requested_db_status == "Approved" and payload.override_critical:
+        override_applied = True
+
+    final_status = (
+        requested_db_status
+        if requested_db_status is not None
+        else _map_status_to_db(verification.overall_status, verification.checks)
+    )
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    extracted_fields["reviewed_at"] = now_iso
+    if payload.reviewer_notes is not None:
+        extracted_fields["reviewer_notes"] = payload.reviewer_notes
+
+    # 3. Persist review_actions first with best-effort compensating rollback on subsequent write failure
+    audit_rows: List[Dict[str, Any]] = []
+    for field_name, new_val in edited_fields.items():
+        old_val = inv.get(field_name) if field_name in inv else old_extracted_fields.get(field_name)
+        audit_rows.append(
+            {
+                "invoice_id": invoice_id,
+                "action_type": "field_edit",
+                "field_name": field_name,
+                "old_value": str(old_val) if old_val is not None else None,
+                "new_value": str(new_val),
+                "reason": payload.reviewer_notes,
+            }
+        )
+    if new_items is not None:
+        audit_rows.append(
+            {
+                "invoice_id": invoice_id,
+                "action_type": "line_items_edit",
+                "field_name": "line_items",
+                "old_value": None,
+                "new_value": f"{len(new_items)} items",
+                "reason": payload.reviewer_notes,
+            }
+        )
+    if override_applied:
+        bypassed_names = ", ".join(c.check_name for c in critical_failures) or "rejected_status"
+        audit_rows.append(
+            {
+                "invoice_id": invoice_id,
+                "action_type": "critical_override",
+                "field_name": bypassed_names,
+                "old_value": current_status,
+                "new_value": "Approved (Override)",
+                "reason": (payload.override_reason or "").strip(),
+            }
+        )
+    if payload.status:
+        audit_rows.append(
+            {
+                "invoice_id": invoice_id,
+                "action_type": "status_change",
+                "field_name": "status",
+                "old_value": current_status,
+                "new_value": final_status,
+                "reason": (
+                    (payload.override_reason or "").strip()
+                    if override_applied
+                    else payload.reviewer_notes
+                ),
+            }
+        )
+
+    inserted_audit_ids: List[str] = []
+    if audit_rows:
+        try:
+            audit_res = sb.table("review_actions").insert(audit_rows).execute()
+            inserted_audit_ids = [str(r["id"]) for r in (audit_res.data or []) if r.get("id")]
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to persist audit trail; invoice update aborted: {exc}",
+            ) from exc
+
+    try:
+        if new_items is not None:
+            sb.table("invoice_line_items").delete().eq("invoice_id", invoice_id).execute()
+            if new_items:
+                sb.table("invoice_line_items").insert(new_items).execute()
+
+        _persist_verification_results(sb, invoice_id, verification.checks)
+
+        update_payload = {
+            **_serialize_header_for_db(updated_header),
+            "status": final_status,
+            "updated_at": now_iso,
+            "extracted_fields": extracted_fields,
+        }
+        sb.table("invoices").update(update_payload).eq("id", invoice_id).execute()
+    except Exception as exc:
+        if inserted_audit_ids:
+            try:
+                sb.table("review_actions").delete().in_("id", inserted_audit_ids).execute()
+            except Exception:
+                pass
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to commit invoice review changes: {exc}",
+        ) from exc
+
+    return get_invoice_detail(invoice_id)
+
+
+def delete_invoice(invoice_id: str) -> None:
+    """Delete an invoice (cascades line items, results & actions) and remove its file from Storage."""
+    settings = get_settings()
+    sb = get_supabase_client()
+
+    inv_res = (
+        sb.table("invoices")
+        .select("id, file_path")
+        .eq("id", invoice_id)
+        .limit(1)
+        .execute()
+    )
+    if not inv_res.data:
+        raise HTTPException(status_code=404, detail="Invoice not found.")
+
+    storage_path = inv_res.data[0].get("file_path")
+    sb.table("invoices").delete().eq("id", invoice_id).execute()
+
+    if storage_path:
+        try:
+            sb.storage.from_(settings.SUPABASE_INVOICES_BUCKET).remove([storage_path])
+        except Exception:
+            pass

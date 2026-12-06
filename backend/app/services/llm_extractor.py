@@ -137,7 +137,7 @@ def call_groq_json(system_prompt: str, user_prompt: str, model: str) -> str:
     last_error: Optional[Exception] = None
     for api_key in keys:
         try:
-            client = Groq(api_key=api_key)
+            client = Groq(api_key=api_key, timeout=60.0, max_retries=1)
             completion = client.chat.completions.create(
                 model=model,
                 messages=[
