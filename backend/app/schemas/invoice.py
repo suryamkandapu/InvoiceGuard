@@ -49,6 +49,7 @@ class LLMInvoiceExtraction(BaseModel):
 
     subtotal: SourcedDecimal = Field(default_factory=SourcedDecimal)
     tax_amount: SourcedDecimal = Field(default_factory=SourcedDecimal)
+    discount_amount: SourcedDecimal = Field(default_factory=SourcedDecimal)
     total_amount: SourcedDecimal = Field(default_factory=SourcedDecimal)
     amount_due: SourcedDecimal = Field(default_factory=SourcedDecimal)
 

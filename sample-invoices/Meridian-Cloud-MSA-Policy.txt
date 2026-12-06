@@ -1,0 +1,12 @@
+MASTER SERVICES AGREEMENT & PROCUREMENT POLICY — MERIDIAN CLOUD INFRASTRUCTURE INC.
+Effective Date: 2026-01-15 | Contract ID: MSA-MC-2026
+
+1. APPROVED RATE CARD
+- Dedicated GPU Inference Cluster (A100-80GB): Approved rate is $1,500.00 per node/month.
+- Managed Vector Storage & Backup (2 TB): Approved rate is $300.00 per unit/month.
+- Any unapproved surcharge or arithmetic discrepancy exceeding $25.00 requires a formal CFO variance override or a corrected vendor credit memo prior to disbursement.
+
+2. PAYMENT TERMS & TAX COMPLIANCE
+- Standard payment terms are Net 30 days from valid invoice receipt.
+- Valid vendor Tax ID (94-3829104) and Purchase Order reference (PO-90412 or active series) are mandatory on all invoices above $1,000.00.
+- California SaaS/Infrastructure tax rate is capped at 9.00% on taxable subtotal.

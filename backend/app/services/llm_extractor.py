@@ -20,7 +20,8 @@ EXTRACTION RULES:
 3. Dates must use ISO format YYYY-MM-DD (e.g., "2026-11-15").
 4. Currency must be a 3-letter ISO code when identifiable (e.g., "USD", "INR", "EUR", "GBP"), or null if absent.
 5. Monetary values and quantities must be plain numbers without currency symbols or commas (e.g., 1250.50).
-6. Output ONLY valid JSON matching the exact schema requested. No markdown fences or commentary."""
+6. For "discount_amount": extract any explicit invoice-level discount, rebate, or promotional deduction as a NON-NEGATIVE plain number (e.g., if the invoice shows "Discount -$76.00" or "Discount (10%): -$50.00", return value 76.00 or 50.00 and copy the exact line into "source_text"). If the invoice explicitly states "$0.00" discount, return 0.00. If no discount is mentioned or the discount amount is unreadable, set both "value" and "source_text" to null.
+7. Output ONLY valid JSON matching the exact schema requested. No markdown fences or commentary."""
 
 JSON_SCHEMA_GUIDE = """Return valid JSON with this exact structure:
 {
@@ -34,6 +35,7 @@ JSON_SCHEMA_GUIDE = """Return valid JSON with this exact structure:
   "currency": {"value": string | null, "source_text": string | null},
   "subtotal": {"value": number | null, "source_text": string | null},
   "tax_amount": {"value": number | null, "source_text": string | null},
+  "discount_amount": {"value": number | null, "source_text": string | null},
   "total_amount": {"value": number | null, "source_text": string | null},
   "amount_due": {"value": number | null, "source_text": string | null},
   "line_items": [
@@ -70,6 +72,9 @@ def verify_extraction_sources(
     """Verify every extracted field and line item against raw_text."""
     norm_doc = _normalize_for_source_check(raw_text)
 
+    if extraction.discount_amount.value is not None:
+        extraction.discount_amount.value = abs(extraction.discount_amount.value)
+
     scalar_fields = [
         "vendor_name",
         "vendor_address",
@@ -81,6 +86,7 @@ def verify_extraction_sources(
         "currency",
         "subtotal",
         "tax_amount",
+        "discount_amount",
         "total_amount",
         "amount_due",
     ]

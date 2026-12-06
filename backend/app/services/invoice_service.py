@@ -152,6 +152,9 @@ def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetai
         mime_type=validated.mime_type,
     )
 
+    raw_discount = _num_to_float(extracted.discount_amount.value)
+    normalized_discount = abs(raw_discount) if raw_discount is not None else None
+
     header_fields = {
         "vendor_name": extracted.vendor_name.value,
         "vendor_address": extracted.vendor_address.value,
@@ -163,6 +166,7 @@ def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetai
         "currency": extracted.currency.value or "USD",
         "subtotal": _num_to_float(extracted.subtotal.value),
         "tax_amount": _num_to_float(extracted.tax_amount.value),
+        "discount_amount": normalized_discount,
         "total_amount": _num_to_float(extracted.total_amount.value),
         "amount_due": _num_to_float(extracted.amount_due.value),
     }
@@ -178,6 +182,7 @@ def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetai
         "currency": extracted.currency,
         "subtotal": extracted.subtotal,
         "tax_amount": extracted.tax_amount,
+        "discount_amount": extracted.discount_amount,
         "total_amount": extracted.total_amount,
         "amount_due": extracted.amount_due,
     }
@@ -203,7 +208,7 @@ def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetai
     verification = run_invoice_verification(
         invoice_id=invoice_id,
         file_hash=validated.file_hash,
-        invoice_data=header_fields,
+        invoice_data={**header_fields, "raw_text": processed.raw_text},
         line_items=line_item_dicts,
         unverified_fields=unverified_fields,
     )
@@ -367,6 +372,17 @@ def apply_human_review(invoice_id: str, payload: HumanReviewRequest) -> InvoiceD
     extracted_fields: Dict[str, Any] = dict(old_extracted_fields)
     unverified_fields: List[str] = list(extracted_fields.get("unverified_fields") or [])
 
+    normalized_payload_discount = (
+        abs(payload.discount_amount)
+        if payload.discount_amount is not None
+        else None
+    )
+    resolved_discount = (
+        normalized_payload_discount
+        if normalized_payload_discount is not None
+        else extracted_fields.get("discount_amount")
+    )
+
     updated_header = {
         "vendor_name": payload.vendor_name if payload.vendor_name is not None else inv.get("vendor_name"),
         "vendor_tax_id": (
@@ -385,11 +401,7 @@ def apply_human_review(invoice_id: str, payload: HumanReviewRequest) -> InvoiceD
         "currency": payload.currency if payload.currency is not None else inv.get("currency"),
         "subtotal": payload.subtotal if payload.subtotal is not None else inv.get("subtotal"),
         "tax_amount": payload.tax_amount if payload.tax_amount is not None else inv.get("tax_amount"),
-        "discount_amount": (
-            payload.discount_amount
-            if payload.discount_amount is not None
-            else extracted_fields.get("discount_amount")
-        ),
+        "discount_amount": resolved_discount,
         "total_amount": payload.total_amount if payload.total_amount is not None else inv.get("total_amount"),
         "amount_due": inv.get("amount_due"),
     }
@@ -398,12 +410,15 @@ def apply_human_review(invoice_id: str, payload: HumanReviewRequest) -> InvoiceD
         exclude={"status", "reviewer_notes", "line_items", "override_critical", "override_reason"},
         exclude_none=True,
     )
+    if "discount_amount" in edited_fields and normalized_payload_discount is not None:
+        edited_fields["discount_amount"] = normalized_payload_discount
+
     remaining_unverified = [f for f in unverified_fields if f not in edited_fields]
     extracted_fields["unverified_fields"] = remaining_unverified
     if payload.vendor_tax_id is not None:
         extracted_fields["vendor_tax_id"] = payload.vendor_tax_id
-    if payload.discount_amount is not None:
-        extracted_fields["discount_amount"] = payload.discount_amount
+    if normalized_payload_discount is not None:
+        extracted_fields["discount_amount"] = normalized_payload_discount
 
     if payload.line_items is not None:
         new_items = [
@@ -432,7 +447,7 @@ def apply_human_review(invoice_id: str, payload: HumanReviewRequest) -> InvoiceD
     verification = run_invoice_verification(
         invoice_id=invoice_id,
         file_hash=inv["file_hash"],
-        invoice_data=updated_header,
+        invoice_data={**updated_header, "raw_text": inv.get("raw_text")},
         line_items=current_items,
         unverified_fields=remaining_unverified,
     )

@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -57,8 +58,10 @@ def run_invoice_verification(
     due_date = _to_date(invoice_data.get("due_date"))
     subtotal = _to_decimal(invoice_data.get("subtotal"))
     tax_amount = _to_decimal(invoice_data.get("tax_amount"))
-    discount_amount = _to_decimal(invoice_data.get("discount_amount"))
+    raw_discount = _to_decimal(invoice_data.get("discount_amount"))
+    discount_amount = abs(raw_discount) if raw_discount is not None else None
     total_amount = _to_decimal(invoice_data.get("total_amount"))
+    raw_text = (invoice_data.get("raw_text") or "").strip()
 
     # 1. Mandatory Fields Check
     missing: List[str] = []
@@ -181,6 +184,25 @@ def run_invoice_verification(
                     status="pass",
                     message="Line items sum matches invoice subtotal.",
                     details={"subtotal": str(subtotal)},
+                )
+            )
+
+    # 4b. Unreadable / Missing Discount Detection
+    if discount_amount is None and raw_text:
+        if re.search(
+            r"\b(discount|rebate|promotional\s+credit|allowance)\b",
+            raw_text,
+            re.IGNORECASE,
+        ):
+            checks.append(
+                VerificationCheck(
+                    check_name="discount_extraction",
+                    status="warning",
+                    message=(
+                        "Document references a discount, but no discount amount was extracted. "
+                        "Verify whether a discount applies before approving."
+                    ),
+                    details={"discount_extracted": False},
                 )
             )
 
