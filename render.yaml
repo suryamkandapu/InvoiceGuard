@@ -1,0 +1,47 @@
+services:
+  - type: web
+    name: invoiceguard-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.2
+      - key: APP_ENV
+        value: production
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_API_KEY_SECONDARY
+        sync: false
+      - key: GROQ_EXTRACTION_MODEL
+        value: openai/gpt-oss-120b
+      - key: GROQ_RAG_MODEL
+        value: openai/gpt-oss-20b
+      - key: EMBEDDING_MODEL_NAME
+        value: BAAI/bge-small-en-v1.5
+      - key: EMBEDDING_DIMENSION
+        value: "384"
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_INVOICES_BUCKET
+        value: invoices
+      - key: SUPABASE_REFERENCE_BUCKET
+        value: reference-docs
+      - key: FRONTEND_ORIGIN
+        sync: false
+
+  - type: web
+    name: invoiceguard-web
+    runtime: node
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start -- -H 0.0.0.0 -p $PORT
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NEXT_PUBLIC_API_BASE_URL
+        sync: false
