@@ -1,0 +1,25 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+pydantic==2.10.4
+pydantic-settings==2.7.1
+python-dotenv==1.0.1
+
+# AI & RAG
+groq==0.15.0
+fastembed==0.5.1
+langchain-text-splitters==0.3.4
+
+# Document Processing & OCR
+PyMuPDF==1.25.1
+pytesseract==0.3.13
+Pillow==10.4.0
+rapidfuzz==3.11.0
+
+# Database & Storage
+supabase==2.11.0
+httpx==0.28.1
+
+# Testing
+pytest==8.3.4
+pytest-asyncio==0.25.0
