@@ -43,6 +43,8 @@ const STATUS_FILTERS = [
   "Rejected",
 ];
 
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+
 export default function EditorialAuditDeskPage() {
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
   const [invoices, setInvoices] = useState<InvoiceSummary[]>([]);
@@ -167,6 +169,15 @@ export default function EditorialAuditDeskPage() {
 
   async function handleFileUpload(file: File) {
     if (uploading) return;
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setNoticeModal({
+        open: true,
+        title: "File Too Large",
+        message: `"${file.name}" exceeds the maximum upload size of 10 MB.`,
+        severity: "warning",
+      });
+      return;
+    }
     setUploading(true);
     setUploadSuccess(null);
     try {
@@ -400,7 +411,7 @@ export default function EditorialAuditDeskPage() {
                     : "Ingest Vendor Invoice (PDF, PNG, JPG, WEBP)"}
                 </p>
                 <p className="mt-0.5 text-[11px] text-stone-500">
-                  Drag & drop or click to upload · Max 15 MB
+                  Drag & drop or click to upload · Max 10 MB
                 </p>
               </div>
             </div>

@@ -10,6 +10,7 @@ ALLOWED_MIME_TYPES = {
     "application/pdf",
     "image/png",
     "image/jpeg",
+    "image/webp",
 }
 
 
@@ -30,6 +31,8 @@ def detect_mime_from_signature(data: bytes) -> str | None:
         return "image/png"
     if data.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
     return None
 
 
@@ -53,7 +56,7 @@ def validate_uploaded_file(file_name: str, file_bytes: bytes) -> ValidatedFile:
     if detected_mime not in ALLOWED_MIME_TYPES:
         raise HTTPException(
             status_code=415,
-            detail=f"Unsupported file format for '{file_name}'. Allowed types: PDF, PNG, JPG, JPEG.",
+            detail=f"Unsupported file format for '{file_name}'. Allowed types: PDF, PNG, JPG, JPEG, WEBP.",
         )
 
     # Verify structural integrity so malformed files fail cleanly at upload time

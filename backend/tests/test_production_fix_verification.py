@@ -1,0 +1,180 @@
+from decimal import Decimal
+from unittest.mock import MagicMock, patch
+import fitz
+import pytest
+from fastapi import HTTPException
+
+from app.config import get_settings
+from app.services.llm_extractor import extract_invoice_data
+from app.services.verification_engine import run_invoice_verification
+from app.utils.file_validator import validate_uploaded_file
+
+
+def _mock_supabase_no_dups():
+    sb = MagicMock()
+    table = MagicMock()
+    table.select.return_value = table
+    table.eq.return_value = table
+    table.ilike.return_value = table
+    table.neq.return_value = table
+    table.order.return_value = table
+    table.limit.return_value = table
+    table.execute.return_value = MagicMock(data=[])
+    sb.table.return_value = table
+    return sb
+
+
+def _make_valid_pdf_bytes() -> bytes:
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Sample Invoice")
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def test_northstar_amount_due_maps_to_total_amount_and_preserves_subtotal_discrepancy():
+    raw_text = (
+        "NORTHSTAR FACILITIES SUPPLY CO.\n"
+        "Invoice Number: NS-2026-1207\n"
+        "Invoice Date: December 7, 2026\n"
+        "Due Date: January 6, 2027\n"
+        "Ergonomic visitor chairs 4 $185.00 $740.00\n"
+        "Adjustable workstation desks 2 $325.00 $650.00\n"
+        "LED task lamps 5 $42.00 $210.00\n"
+        "Cable management kits 6 $31.50 $189.00\n"
+        "Printed Subtotal: $1,785.50\n"
+        "Discount: $0.00\n"
+        "Sales Tax (8%): $142.84\n"
+        "AMOUNT DUE: $1,928.34"
+    )
+    payload = """{
+      "vendor_name": {"value": "NORTHSTAR FACILITIES SUPPLY CO.", "source_text": "NORTHSTAR FACILITIES SUPPLY CO."},
+      "invoice_number": {"value": "NS-2026-1207", "source_text": "Invoice Number: NS-2026-1207"},
+      "invoice_date": {"value": "2026-12-07", "source_text": "Invoice Date: December 7, 2026"},
+      "due_date": {"value": "2027-01-06", "source_text": "Due Date: January 6, 2027"},
+      "currency": {"value": "USD", "source_text": "$1,928.34"},
+      "subtotal": {"value": 1785.50, "source_text": "Printed Subtotal: $1,785.50"},
+      "discount_amount": {"value": 0.00, "source_text": "Discount: $0.00"},
+      "tax_amount": {"value": 142.84, "source_text": "Sales Tax (8%): $142.84"},
+      "total_amount": {"value": null, "source_text": null},
+      "amount_due": {"value": 1928.34, "source_text": "AMOUNT DUE: $1,928.34"},
+      "line_items": [
+        {"description": "Ergonomic visitor chairs", "quantity": 4, "unit_price": 185.00, "line_total": 740.00, "source_text": "Ergonomic visitor chairs 4 $185.00 $740.00"},
+        {"description": "Adjustable workstation desks", "quantity": 2, "unit_price": 325.00, "line_total": 650.00, "source_text": "Adjustable workstation desks 2 $325.00 $650.00"},
+        {"description": "LED task lamps", "quantity": 5, "unit_price": 42.00, "line_total": 210.00, "source_text": "LED task lamps 5 $42.00 $210.00"},
+        {"description": "Cable management kits", "quantity": 6, "unit_price": 31.50, "line_total": 189.00, "source_text": "Cable management kits 6 $31.50 $189.00"}
+      ]
+    }"""
+
+    with patch("app.services.llm_extractor.call_groq_json", return_value=payload):
+        extracted, err = extract_invoice_data(raw_text)
+
+    assert err is None
+    assert extracted is not None
+    assert extracted.total_amount.value == Decimal("1928.34")
+    assert extracted.total_amount.verified is True
+    assert extracted.total_amount.source_text == "AMOUNT DUE: $1,928.34"
+
+    with patch("app.services.verification_engine.get_supabase_client", side_effect=_mock_supabase_no_dups):
+        summary = run_invoice_verification(
+            invoice_id="inv-northstar-1",
+            file_hash="hash-northstar-1",
+            invoice_data={
+                "vendor_name": extracted.vendor_name.value,
+                "invoice_number": extracted.invoice_number.value,
+                "invoice_date": str(extracted.invoice_date.value),
+                "due_date": str(extracted.due_date.value),
+                "subtotal": float(extracted.subtotal.value),
+                "discount_amount": float(extracted.discount_amount.value),
+                "tax_amount": float(extracted.tax_amount.value),
+                "total_amount": float(extracted.total_amount.value),
+                "raw_text": raw_text,
+            },
+            line_items=[
+                {"description": "Ergonomic visitor chairs", "quantity": 4, "unit_price": 185.0, "line_total": 740.0},
+                {"description": "Adjustable workstation desks", "quantity": 2, "unit_price": 325.0, "line_total": 650.0},
+                {"description": "LED task lamps", "quantity": 5, "unit_price": 42.0, "line_total": 210.0},
+                {"description": "Cable management kits", "quantity": 6, "unit_price": 31.5, "line_total": 189.0},
+            ],
+            unverified_fields=[],
+        )
+
+    by_name = {c.check_name: c for c in summary.checks}
+    assert by_name["required_fields"].status == "pass"
+    assert by_name["source_verification"].status == "pass"
+    assert by_name["line_item_math"].status == "pass"
+    assert by_name["subtotal_math"].status == "fail"
+    assert by_name["subtotal_math"].details["difference"] == "3.50"
+    assert by_name["grand_total_math"].status == "pass"
+    assert summary.overall_status == "flagged"
+
+
+def test_competing_totals_are_not_guessed():
+    raw_text = (
+        "VENDOR CO\nINV-99\n2026-12-07\n"
+        "Subtotal $500.00\nTax $40.00\n"
+        "Balance Due: $540.00\nAmount Due: $610.00"
+    )
+    payload = """{
+      "vendor_name": {"value": "VENDOR CO", "source_text": "VENDOR CO"},
+      "invoice_number": {"value": "INV-99", "source_text": "INV-99"},
+      "invoice_date": {"value": "2026-12-07", "source_text": "2026-12-07"},
+      "subtotal": {"value": 500.00, "source_text": "Subtotal $500.00"},
+      "tax_amount": {"value": 40.00, "source_text": "Tax $40.00"},
+      "total_amount": {"value": null, "source_text": null},
+      "amount_due": {"value": 610.00, "source_text": "Amount Due: $610.00"},
+      "line_items": []
+    }"""
+
+    with patch("app.services.llm_extractor.call_groq_json", return_value=payload):
+        extracted, err = extract_invoice_data(raw_text)
+
+    assert err is None
+    assert extracted is not None
+    assert extracted.total_amount.value is None
+    assert extracted.total_amount.verified is False
+    assert extracted.total_amount.warning is not None
+
+
+def test_missing_total_is_not_fabricated_from_subtotal_and_tax():
+    raw_text = "VENDOR CO\nINV-100\n2026-12-07\nSubtotal $200.00\nTax $20.00"
+    payload = """{
+      "vendor_name": {"value": "VENDOR CO", "source_text": "VENDOR CO"},
+      "invoice_number": {"value": "INV-100", "source_text": "INV-100"},
+      "invoice_date": {"value": "2026-12-07", "source_text": "2026-12-07"},
+      "subtotal": {"value": 200.00, "source_text": "Subtotal $200.00"},
+      "tax_amount": {"value": 20.00, "source_text": "Tax $20.00"},
+      "total_amount": {"value": null, "source_text": null},
+      "amount_due": {"value": null, "source_text": null},
+      "line_items": []
+    }"""
+
+    with patch("app.services.llm_extractor.call_groq_json", return_value=payload):
+        extracted, err = extract_invoice_data(raw_text)
+
+    assert err is None
+    assert extracted is not None
+    assert extracted.total_amount.value is None
+
+
+def test_upload_limit_10mb_and_corrupted_file_checks():
+    settings = get_settings()
+    assert settings.MAX_UPLOAD_SIZE_MB == 10
+
+    valid_pdf = _make_valid_pdf_bytes()
+    validated = validate_uploaded_file("valid.pdf", valid_pdf)
+    assert validated.mime_type == "application/pdf"
+
+    oversized = b"%PDF-1.4\n" + (b"0" * (10 * 1024 * 1024 + 1))
+    with pytest.raises(HTTPException) as exc_size:
+        validate_uploaded_file("too_big.pdf", oversized)
+    assert exc_size.value.status_code == 413
+
+    with pytest.raises(HTTPException) as exc_type:
+        validate_uploaded_file("notes.txt", b"not a valid document")
+    assert exc_type.value.status_code == 415
+
+    with pytest.raises(HTTPException) as exc_corrupt:
+        validate_uploaded_file("broken.pdf", b"%PDF-1.4\ncorrupted-content")
+    assert exc_corrupt.value.status_code == 400
