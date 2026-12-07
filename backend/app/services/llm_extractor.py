@@ -59,9 +59,17 @@ _TOTAL_LABEL_PATTERN = re.compile(
 )
 
 
+import logging
+
+logger = logging.getLogger(__name__)
+
+
 def _normalize_for_source_check(text: str) -> str:
-    """Collapse whitespace and lowercase text for reliable source-quote matching."""
-    return re.sub(r"\s+", " ", text).strip().lower()
+    """Collapse whitespace, dashes, and currency spacing for reliable source-quote matching."""
+    cleaned = re.sub(r"[\u2010-\u2015-]", "-", text)
+    cleaned = re.sub(r"\s*-\s*", " - ", cleaned)
+    cleaned = re.sub(r"([$€£¥₹])\s+", r"\1", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
 
 
 def verify_source_quote(source_text: Optional[str], normalized_doc_text: str) -> bool:
@@ -100,6 +108,14 @@ def normalize_total_extraction(
     total_field: SourcedDecimal = extraction.total_amount
     due_field: SourcedDecimal = extraction.amount_due
 
+    logger.debug(
+        "normalize_total_extraction start: total_val=%s total_ver=%s due_val=%s due_ver=%s",
+        total_field.value,
+        total_field.verified,
+        due_field.value,
+        due_field.verified,
+    )
+
     if total_field.value is not None:
         return extraction
 
@@ -119,6 +135,7 @@ def normalize_total_extraction(
                 "manual review required rather than guessing."
             ),
         )
+        logger.debug("normalize_total_extraction flagged competing totals: %s", competing)
         return extraction
 
     if not due_field.verified:
@@ -128,6 +145,7 @@ def normalize_total_extraction(
             verified=False,
             warning=due_field.warning or "Not found in document – verify manually",
         )
+        logger.debug("normalize_total_extraction left total_amount unverified because amount_due unverified")
         return extraction
 
     extraction.total_amount = SourcedDecimal(
@@ -136,6 +154,7 @@ def normalize_total_extraction(
         verified=True,
         warning=None,
     )
+    logger.debug("normalize_total_extraction mapped amount_due=%s to total_amount", due_field.value)
     return extraction
 
 

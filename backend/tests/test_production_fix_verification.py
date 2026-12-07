@@ -178,3 +178,78 @@ def test_upload_limit_10mb_and_corrupted_file_checks():
     with pytest.raises(HTTPException) as exc_corrupt:
         validate_uploaded_file("broken.pdf", b"%PDF-1.4\ncorrupted-content")
     assert exc_corrupt.value.status_code == 400
+
+def test_real_synthetic_pdf_amount_due_and_subtotal_discrepancy():
+    import json
+    from pathlib import Path
+    from app.services.document_processor import process_document
+
+    pdf_path = Path("/Users/suryamkandapu/Downloads/InvoiceGuard_Synthetic_Validation_Invoice.pdf")
+    if not pdf_path.is_file():
+        pytest.skip("Real synthetic validation PDF not present at expected path")
+
+    processed = process_document(pdf_path.read_bytes(), "application/pdf")
+    assert processed.has_usable_text is True
+    assert "AMOUNT DUE" in processed.raw_text
+    assert "$1,928.34" in processed.raw_text
+
+    payload = json.dumps({
+      "vendor_name": {"value": "NORTHSTAR FACILITIES SUPPLY CO.", "source_text": "NORTHSTAR FACILITIES SUPPLY CO."},
+      "invoice_number": {"value": "NS-2026-1207", "source_text": "Invoice number: NS-2026-1207"},
+      "invoice_date": {"value": "2026-12-07", "source_text": "Invoice date: December 7, 2026"},
+      "due_date": {"value": "2027-01-06", "source_text": "Due date: January 6, 2027"},
+      "currency": {"value": "USD", "source_text": "$1,928.34"},
+      "subtotal": {"value": 1785.50, "source_text": "Subtotal\n$1,785.50"},
+      "discount_amount": {"value": 0.00, "source_text": "Discount\n$0.00"},
+      "tax_amount": {"value": 142.84, "source_text": "Sales tax (8.00%)\n$142.84"},
+      "total_amount": {"value": None, "source_text": None},
+      "amount_due": {"value": 1928.34, "source_text": "AMOUNT DUE\n$1,928.34"},
+      "line_items": [
+        {"description": "Ergonomic visitor chairs, charcoal", "quantity": 4, "unit_price": 185.00, "line_total": 740.00, "source_text": "NS-CHAIR-14\nErgonomic visitor chairs, charcoal\n4\n$185.00\n$740.00"},
+        {"description": "Adjustable workstation desks", "quantity": 2, "unit_price": 325.00, "line_total": 650.00, "source_text": "NS-DESK-08\nAdjustable workstation desks\n2\n$325.00\n$650.00"},
+        {"description": "LED task lamps, 4000K", "quantity": 5, "unit_price": 42.00, "line_total": 210.00, "source_text": "NS-LAMP-03\nLED task lamps, 4000K\n5\n$42.00\n$210.00"},
+        {"description": "Cable management kits", "quantity": 6, "unit_price": 31.50, "line_total": 189.00, "source_text": "NS-CABLE-22\nCable management kits\n6\n$31.50\n$189.00"}
+      ]
+    })
+
+    with patch("app.services.llm_extractor.call_groq_json", return_value=payload):
+        extracted, err = extract_invoice_data(processed.raw_text)
+
+    assert err is None
+    assert extracted is not None
+    assert extracted.total_amount.value == Decimal("1928.34")
+    assert extracted.total_amount.verified is True
+    assert extracted.subtotal.value == Decimal("1785.50")
+    assert extracted.tax_amount.value == Decimal("142.84")
+
+    with patch("app.services.verification_engine.get_supabase_client", side_effect=_mock_supabase_no_dups):
+        summary = run_invoice_verification(
+            invoice_id="inv-real-pdf-1",
+            file_hash="hash-real-pdf-1",
+            invoice_data={
+                "vendor_name": extracted.vendor_name.value,
+                "invoice_number": extracted.invoice_number.value,
+                "invoice_date": str(extracted.invoice_date.value),
+                "due_date": str(extracted.due_date.value),
+                "subtotal": float(extracted.subtotal.value),
+                "discount_amount": float(extracted.discount_amount.value),
+                "tax_amount": float(extracted.tax_amount.value),
+                "total_amount": float(extracted.total_amount.value),
+                "raw_text": processed.raw_text,
+            },
+            line_items=[
+                {"description": "Ergonomic visitor chairs, charcoal", "quantity": 4, "unit_price": 185.0, "line_total": 740.0},
+                {"description": "Adjustable workstation desks", "quantity": 2, "unit_price": 325.0, "line_total": 650.0},
+                {"description": "LED task lamps, 4000K", "quantity": 5, "unit_price": 42.0, "line_total": 210.0},
+                {"description": "Cable management kits", "quantity": 6, "unit_price": 31.5, "line_total": 189.0},
+            ],
+            unverified_fields=[],
+        )
+
+    by_name = {c.check_name: c for c in summary.checks}
+    assert by_name["required_fields"].status == "pass"
+    assert by_name["line_item_math"].status == "pass"
+    assert by_name["subtotal_math"].status == "fail"
+    assert by_name["subtotal_math"].details["difference"] == "3.50"
+    assert by_name["grand_total_math"].status == "pass"
+    assert summary.overall_status == "flagged"
