@@ -7,13 +7,12 @@ import {
   AlertCircle,
   CheckCircle2,
   ChevronRight,
-  Copy,
   FileText,
   Loader2,
   Plus,
   RefreshCw,
   Search,
-  Settings2,
+  X,
   XCircle,
 } from "lucide-react";
 import { FriendlyNoticeModal } from "@/components/AuditDialogs";
@@ -23,10 +22,8 @@ import type { InvoiceSummary } from "@/types/invoice";
 
 const STATUS_TABS = [
   "All",
-  "Processing",
   "Ready for Review",
   "Needs Attention",
-  "Potential Duplicate",
   "Approved",
   "Rejected",
 ] as const;
@@ -119,21 +116,25 @@ export default function DashboardPage() {
 
   const counts = useMemo(() => {
     const normalize = (s: string) => (s || "").trim().toLowerCase();
+    const ready = invoices.filter(
+      (i) => normalize(i.status) === "ready for review"
+    ).length;
+    const attention = invoices.filter(
+      (i) => normalize(i.status) === "needs attention"
+    ).length;
+    const approved = invoices.filter(
+      (i) => normalize(i.status) === "approved"
+    ).length;
+    const rejected = invoices.filter(
+      (i) => normalize(i.status) === "rejected"
+    ).length;
+
     return {
-      processing: invoices.filter((i) => normalize(i.status) === "processing")
-        .length,
-      ready: invoices.filter((i) => normalize(i.status) === "ready for review")
-        .length,
-      attention: invoices.filter(
-        (i) => normalize(i.status) === "needs attention"
-      ).length,
-      duplicate: invoices.filter(
-        (i) => normalize(i.status) === "potential duplicate"
-      ).length,
-      approved: invoices.filter((i) => normalize(i.status) === "approved")
-        .length,
-      rejected: invoices.filter((i) => normalize(i.status) === "rejected")
-        .length,
+      all: invoices.length,
+      ready,
+      attention,
+      approved,
+      rejected,
     };
   }, [invoices]);
 
@@ -157,54 +158,57 @@ export default function DashboardPage() {
 
   const statusItems = [
     {
-      label: "Processing",
-      count: counts.processing,
-      icon: Settings2,
-      iconTone: "text-sky-700 bg-sky-50 border-sky-200",
-    },
-    {
       label: "Ready for Review",
+      subtitle: "Awaiting human sign-off",
       count: counts.ready,
       icon: FileText,
-      iconTone: "text-amber-800 bg-amber-50 border-amber-200",
+      iconTone: "text-sky-700 bg-sky-50 border-sky-200/80",
+      topAccent: "bg-sky-500/80",
+      activeRing: "border-[#1C1B19] ring-2 ring-[#1C1B19]/10 bg-[#FAF8F5]",
     },
     {
       label: "Needs Attention",
+      subtitle: "Flags or missing fields",
       count: counts.attention,
       icon: AlertCircle,
-      iconTone: "text-amber-700 bg-amber-50 border-amber-200",
-    },
-    {
-      label: "Potential Duplicate",
-      count: counts.duplicate,
-      icon: Copy,
-      iconTone: "text-stone-700 bg-stone-100 border-stone-200",
+      iconTone: "text-amber-700 bg-amber-50 border-amber-200/80",
+      topAccent: "bg-amber-500/80",
+      activeRing: "border-[#1C1B19] ring-2 ring-[#1C1B19]/10 bg-[#FAF8F5]",
     },
     {
       label: "Approved",
+      subtitle: "Cleared for settlement",
       count: counts.approved,
       icon: CheckCircle2,
-      iconTone: "text-emerald-700 bg-emerald-50 border-emerald-200",
+      iconTone: "text-emerald-700 bg-emerald-50 border-emerald-200/80",
+      topAccent: "bg-emerald-500/80",
+      activeRing: "border-[#1C1B19] ring-2 ring-[#1C1B19]/10 bg-[#FAF8F5]",
     },
     {
       label: "Rejected",
+      subtitle: "Declined or returned",
       count: counts.rejected,
       icon: XCircle,
-      iconTone: "text-red-700 bg-red-50 border-red-200",
+      iconTone: "text-rose-700 bg-rose-50 border-rose-200/80",
+      topAccent: "bg-rose-500/80",
+      activeRing: "border-[#1C1B19] ring-2 ring-[#1C1B19]/10 bg-[#FAF8F5]",
     },
   ];
 
+  const hasActiveFilters = activeTab !== "All" || searchQuery.trim().length > 0;
+
   return (
     <div className="space-y-6">
-      {/* Unified Status Summary Strip */}
+      {/* KPI Summary Cards */}
       <section
         aria-label="Invoice status summary"
-        className="grid grid-cols-2 overflow-hidden rounded-xl border border-stone-200/90 bg-white shadow-2xs sm:grid-cols-3 lg:grid-cols-6 lg:divide-x lg:divide-stone-200/70"
+        className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4"
       >
         {statusItems.map((item) => {
           const Icon = item.icon;
           const isSelected =
             activeTab.toLowerCase() === item.label.toLowerCase();
+
           return (
             <button
               key={item.label}
@@ -216,23 +220,41 @@ export default function DashboardPage() {
                     : item.label
                 )
               }
-              className={`flex flex-col items-start p-4 text-left transition ${
+              className={`group relative flex flex-col justify-between overflow-hidden rounded-xl border p-4 text-left transition-all ${
                 isSelected
-                  ? "bg-[#FAF8F5] ring-1 ring-inset ring-[#1C1B19]"
-                  : "hover:bg-[#FAF8F5]/70"
+                  ? item.activeRing
+                  : "border-stone-200/90 bg-white shadow-2xs hover:-translate-y-0.5 hover:border-stone-300 hover:bg-[#FAF8F5]/60"
               }`}
             >
-              <div
-                className={`flex h-7 w-7 items-center justify-center rounded-lg border ${item.iconTone}`}
-              >
-                <Icon className="h-3.5 w-3.5" />
+              <span
+                aria-hidden="true"
+                className={`absolute inset-x-0 top-0 h-0.5 ${item.topAccent}`}
+              />
+
+              <div className="flex w-full items-start justify-between gap-3">
+                <div>
+                  <p className="font-sans text-xs font-semibold tracking-tight text-stone-800">
+                    {item.label}
+                  </p>
+                  <p className="mt-0.5 font-sans text-[11px] text-stone-500">
+                    {item.subtitle}
+                  </p>
+                </div>
+                <div
+                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${item.iconTone}`}
+                >
+                  <Icon className="h-4 w-4" />
+                </div>
               </div>
-              <span className="mt-3 font-mono text-2xl font-semibold tabular-nums text-[#141413]">
-                {loading ? "—" : item.count}
-              </span>
-              <span className="mt-1 text-xs font-medium text-stone-600">
-                {item.label}
-              </span>
+
+              <div className="mt-4 flex w-full items-baseline justify-between border-t border-stone-100 pt-3">
+                <span className="font-mono text-2xl font-semibold tabular-nums tracking-tight text-[#141413]">
+                  {loading ? "—" : item.count}
+                </span>
+                <span className="font-sans text-[11px] font-medium text-stone-400 transition group-hover:text-stone-700">
+                  {isSelected ? "Filtering" : "Filter"} →
+                </span>
+              </div>
             </button>
           );
         })}
@@ -241,11 +263,35 @@ export default function DashboardPage() {
       {/* All Invoices Section */}
       <section className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="font-serif text-lg font-semibold text-[#141413]">
-            All Invoices
-          </h2>
+          <div className="flex items-baseline gap-2.5">
+            <h2 className="font-serif text-lg font-semibold text-[#141413]">
+              All Invoices
+            </h2>
+            {!loading && (
+              <span className="font-mono text-xs tabular-nums text-stone-500">
+                ({filteredInvoices.length}
+                {filteredInvoices.length !== invoices.length
+                  ? ` of ${invoices.length}`
+                  : ""}
+                )
+              </span>
+            )}
+          </div>
 
           <div className="flex items-center gap-2">
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab("All");
+                  setSearchQuery("");
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900"
+              >
+                <X className="h-3.5 w-3.5" />
+                Clear filters
+              </button>
+            )}
             <button
               type="button"
               onClick={() => loadInvoices(true)}
@@ -267,37 +313,74 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        {/* Search Bar */}
-        <div className="relative">
-          <Search className="pointer-events-none absolute top-2.5 left-3.5 h-4 w-4 text-stone-400" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search by vendor or invoice number..."
-            className="w-full rounded-xl border border-stone-200/90 bg-white py-2.5 pr-4 pl-10 text-xs text-stone-900 shadow-2xs placeholder:text-stone-400 focus:border-stone-800 focus:outline-none"
-          />
-        </div>
+        {/* Search + Filter Toolbar */}
+        <div className="rounded-xl border border-stone-200/90 bg-white p-3 shadow-2xs">
+          <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+            {/* Status Filter Pills */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {STATUS_TABS.map((tab) => {
+                const active = activeTab === tab;
+                const tabCount =
+                  tab === "All"
+                    ? counts.all
+                    : tab === "Ready for Review"
+                      ? counts.ready
+                      : tab === "Needs Attention"
+                        ? counts.attention
+                        : tab === "Approved"
+                          ? counts.approved
+                          : counts.rejected;
 
-        {/* Status Filter Pills */}
-        <div className="flex flex-wrap gap-1.5">
-          {STATUS_TABS.map((tab) => {
-            const active = activeTab === tab;
-            return (
-              <button
-                key={tab}
-                type="button"
-                onClick={() => setActiveTab(tab)}
-                className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-                  active
-                    ? "border-[#1C1B19] bg-[#1C1B19] text-white shadow-2xs"
-                    : "border-stone-200/90 bg-white text-stone-700 hover:border-stone-300 hover:bg-stone-50"
-                }`}
-              >
-                {tab}
-              </button>
-            );
-          })}
+                return (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setActiveTab(tab)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                      active
+                        ? "border-[#1C1B19] bg-[#1C1B19] text-white shadow-2xs"
+                        : "border-stone-200/80 bg-[#FAF8F5]/70 text-stone-700 hover:border-stone-300 hover:bg-[#FAF8F5]"
+                    }`}
+                  >
+                    <span>{tab}</span>
+                    {!loading && (
+                      <span
+                        className={`rounded px-1.5 py-0.2 font-mono text-[10px] tabular-nums ${
+                          active
+                            ? "bg-white/15 text-amber-200"
+                            : "bg-stone-200/70 text-stone-600"
+                        }`}
+                      >
+                        {tabCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Search Input */}
+            <div className="relative w-full md:w-72">
+              <Search className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5 text-stone-400" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search vendor, invoice #, or file..."
+                className="w-full rounded-lg border border-stone-200 bg-[#FAF8F5]/50 py-1.5 pr-8 pl-8.5 text-xs text-stone-900 placeholder:text-stone-400 focus:border-stone-800 focus:bg-white focus:outline-none"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label="Clear search"
+                  onClick={() => setSearchQuery("")}
+                  className="absolute top-2 right-2.5 text-stone-400 hover:text-stone-700"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
         </div>
 
         {/* Invoices Table Card */}
@@ -345,7 +428,7 @@ export default function DashboardPage() {
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead>
-                  <tr className="border-b border-stone-200/80 bg-[#FAF8F5] text-[11px] font-semibold text-stone-600">
+                  <tr className="border-b border-stone-200/80 bg-[#FAF8F5] text-[11px] font-semibold tracking-wide text-stone-600 uppercase">
                     <th className="py-3 pr-4 pl-5">Vendor / Invoice</th>
                     <th className="px-4 py-3">Invoice #</th>
                     <th className="px-4 py-3">Amount</th>
