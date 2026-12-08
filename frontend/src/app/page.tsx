@@ -1,630 +1,469 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useState } from "react";
+import Link from "next/link";
 import {
+  ArrowRight,
   BookOpen,
   CheckCircle2,
-  FileCheck,
-  FileWarning,
-  Loader2,
-  RefreshCw,
-  Search,
+  ChevronDown,
+  FileSearch,
+  Layers,
+  Lock,
+  Plus,
+  Scale,
   ShieldCheck,
-  UploadCloud,
 } from "lucide-react";
-import {
-  DuplicateInvoiceModal,
-  FriendlyNoticeModal,
-} from "@/components/AuditDialogs";
-import { AuditWorkspace } from "@/components/AuditWorkspace";
-import { KnowledgeBaseDrawer } from "@/components/KnowledgeBaseDrawer";
-import { InvoiceStatusBadge } from "@/components/StatusBadge";
-import {
-  ApiError,
-  checkBackendHealth,
-  deleteInvoiceById,
-  fetchInvoiceDetail,
-  fetchInvoices,
-  getFriendlyErrorSummary,
-  uploadInvoiceFile,
-} from "@/lib/api";
-import type {
-  DuplicateInvoiceInfo,
-  InvoiceDetail,
-  InvoiceSummary,
-} from "@/types/invoice";
 
-const STATUS_FILTERS = [
-  "ALL",
-  "Needs Attention",
-  "Potential Duplicate",
-  "Ready for Review",
-  "Approved",
-  "Rejected",
+interface FaqEntry {
+  q: string;
+  a: string;
+}
+
+const FAQ_ITEMS: FaqEntry[] = [
+  {
+    q: "How does InvoiceGuard check an uploaded invoice?",
+    a: "Uploaded PDFs and images are processed to extract structured header fields and line items, match verbatim source quotes where available, check for duplicates, and run deterministic verification rules across totals, dates, and required fields.",
+  },
+  {
+    q: "What is the difference between verification checks and field grounding?",
+    a: "Verification checks evaluate rule-based conditions such as line-item math, subtotal math, grand total math, date sequence, required fields, and duplicates. Field grounding tracks whether extracted values match verbatim text in the source document.",
+  },
+  {
+    q: "What happens when an invoice has critical issues or potential duplicates?",
+    a: "Critical issues lock standard approval so discrepancies are reviewed first. You can edit fields or line items and click Save & Re-Verify, reject the invoice, or submit a formal policy override with a mandatory reason.",
+  },
+  {
+    q: "How does the Policy section work?",
+    a: "Under Policy, you can upload reference documents such as vendor policies, contracts, purchase orders, rate cards, or tax rules and ask questions that return answers with cited document excerpts.",
+  },
 ];
 
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-
-export default function EditorialAuditDeskPage() {
-  const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
-  const [invoices, setInvoices] = useState<InvoiceSummary[]>([]);
-  const [statusFilter, setStatusFilter] = useState<string>("ALL");
-  const [searchQuery, setSearchQuery] = useState<string>("");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [selectedDetail, setSelectedDetail] = useState<InvoiceDetail | null>(
-    null
-  );
-
-  const [loadingList, setLoadingList] = useState(true);
-  const [loadingDetail, setLoadingDetail] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [dragOver, setDragOver] = useState(false);
-  const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
-
-  // Duplicate Invoice Modal state
-  const [duplicateModal, setDuplicateModal] = useState<{
-    open: boolean;
-    existingInvoice: DuplicateInvoiceInfo | null;
-    message?: string;
-  }>({
-    open: false,
-    existingInvoice: null,
-  });
-
-  // Friendly Notice Modal state (replaces raw red banners)
-  const [noticeModal, setNoticeModal] = useState<{
-    open: boolean;
-    title: string;
-    message: string;
-    severity: "warning" | "error";
-  }>({
-    open: false,
-    title: "",
-    message: "",
-    severity: "warning",
-  });
-
-  // Knowledge base drawer state
-  const [ragOpen, setRagOpen] = useState(false);
-  const [ragQuestion, setRagQuestion] = useState<string | undefined>(
-    undefined
-  );
-
-  const loadListAndSelect = useCallback(
-    async (preferredId?: string) => {
-      setLoadingList(true);
-      try {
-        const [healthy, list] = await Promise.all([
-          checkBackendHealth(),
-          fetchInvoices(),
-        ]);
-        setBackendOnline(healthy);
-        setInvoices(list);
-
-        const targetId =
-          preferredId ||
-          (selectedId && list.some((i) => i.id === selectedId)
-            ? selectedId
-            : list[0]?.id || null);
-
-        setSelectedId(targetId);
-        if (targetId) {
-          setLoadingDetail(true);
-          const detail = await fetchInvoiceDetail(targetId);
-          setSelectedDetail(detail);
-        } else {
-          setSelectedDetail(null);
-        }
-      } catch (err) {
-        setBackendOnline(false);
-        const friendly = getFriendlyErrorSummary(err);
-        setNoticeModal({
-          open: true,
-          title: friendly.title,
-          message: friendly.message,
-          severity: friendly.severity,
-        });
-      } finally {
-        setLoadingList(false);
-        setLoadingDetail(false);
-      }
-    },
-    [selectedId]
-  );
-
-  useEffect(() => {
-    loadListAndSelect();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  async function handleSelectInvoice(id: string) {
-    setSelectedId(id);
-    setLoadingDetail(true);
-    try {
-      const detail = await fetchInvoiceDetail(id);
-      setSelectedDetail(detail);
-    } catch (err) {
-      const friendly = getFriendlyErrorSummary(err);
-      setNoticeModal({
-        open: true,
-        title: friendly.title,
-        message: friendly.message,
-        severity: friendly.severity,
-      });
-    } finally {
-      setLoadingDetail(false);
-    }
-  }
-
-  async function handleViewExistingInvoice(existingId: string) {
-    setDuplicateModal({ open: false, existingInvoice: null });
-    setStatusFilter("ALL");
-    setSearchQuery("");
-    if (!invoices.some((inv) => inv.id === existingId)) {
-      await loadListAndSelect(existingId);
-    } else {
-      await handleSelectInvoice(existingId);
-    }
-  }
-
-  async function handleFileUpload(file: File) {
-    if (uploading) return;
-    if (file.size > MAX_UPLOAD_BYTES) {
-      setNoticeModal({
-        open: true,
-        title: "File Too Large",
-        message: `"${file.name}" exceeds the maximum upload size of 10 MB.`,
-        severity: "warning",
-      });
-      return;
-    }
-    setUploading(true);
-    setUploadSuccess(null);
-    try {
-      const created = await uploadInvoiceFile(file);
-      const updatedList = await fetchInvoices();
-      setInvoices(updatedList);
-      setSelectedId(created.id);
-      setSelectedDetail(created);
-      setUploadSuccess(
-        `Uploaded "${created.file_name}" (${
-          created.vendor_name || "Vendor extracted"
-        }) — status: ${created.status}.`
-      );
-    } catch (err) {
-      if (
-        err instanceof ApiError &&
-        err.status === 409 &&
-        err.code === "DUPLICATE_INVOICE" &&
-        err.existingInvoice
-      ) {
-        setDuplicateModal({
-          open: true,
-          existingInvoice: err.existingInvoice,
-          message: err.detail,
-        });
-      } else {
-        const friendly = getFriendlyErrorSummary(err);
-        setNoticeModal({
-          open: true,
-          title: friendly.title,
-          message: friendly.message,
-          severity: friendly.severity,
-        });
-      }
-    } finally {
-      setUploading(false);
-    }
-  }
-
-  async function handleDeleteInvoice(id: string) {
-    try {
-      await deleteInvoiceById(id);
-      const remaining = invoices.filter((i) => i.id !== id);
-      setInvoices(remaining);
-      const nextId = remaining[0]?.id || null;
-      setSelectedId(nextId);
-      if (nextId) {
-        const detail = await fetchInvoiceDetail(nextId);
-        setSelectedDetail(detail);
-      } else {
-        setSelectedDetail(null);
-      }
-    } catch (err) {
-      const friendly = getFriendlyErrorSummary(err);
-      setNoticeModal({
-        open: true,
-        title: friendly.title,
-        message: friendly.message,
-        severity: friendly.severity,
-      });
-    }
-  }
-
-  function handleInvoiceUpdated(updated: InvoiceDetail) {
-    setSelectedDetail(updated);
-    setInvoices((prev) =>
-      prev.map((item) =>
-        item.id === updated.id
-          ? {
-              ...item,
-              vendor_name: updated.vendor_name,
-              invoice_number: updated.invoice_number,
-              total_amount: updated.total_amount,
-              currency: updated.currency,
-              status: updated.status,
-              updated_at: updated.updated_at,
-            }
-          : item
-      )
-    );
-  }
-
-  const filteredInvoices = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return invoices.filter((inv) => {
-      const matchesStatus =
-        statusFilter === "ALL" || inv.status === statusFilter;
-      if (!matchesStatus) return false;
-      if (!q) return true;
-      return (
-        (inv.vendor_name || "").toLowerCase().includes(q) ||
-        (inv.invoice_number || "").toLowerCase().includes(q) ||
-        (inv.file_name || "").toLowerCase().includes(q)
-      );
-    });
-  }, [invoices, statusFilter, searchQuery]);
-
-  const metrics = useMemo(() => {
-    const attention = invoices.filter(
-      (i) =>
-        i.status === "Needs Attention" || i.status === "Potential Duplicate"
-    ).length;
-    const ready = invoices.filter(
-      (i) => i.status === "Ready for Review"
-    ).length;
-    const approved = invoices.filter((i) => i.status === "Approved").length;
-    return { total: invoices.length, attention, ready, approved };
-  }, [invoices]);
+export default function LandingPage() {
+  const [openFaq, setOpenFaq] = useState<number | null>(0);
 
   return (
-    <div className="flex min-h-screen flex-col">
-      {/* Editorial Masthead */}
-      <header className="sticky top-0 z-30 border-b border-stone-200/90 bg-white/95 backdrop-blur-xs">
-        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-4 px-6 py-3.5">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#141413] text-white shadow-xs">
-              <ShieldCheck className="h-5 w-5 text-amber-400" />
+    <div className="min-h-screen bg-[#FAF8F5] text-[#141413]">
+      {/* Sticky Editorial Header */}
+      <header className="sticky top-0 z-30 border-b border-stone-200/80 bg-[#FAF8F5]/95 backdrop-blur-xs">
+        <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-4 px-5 py-4 sm:px-8">
+          <Link href="/" className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#1C1B19] text-amber-300 shadow-2xs">
+              <Scale className="h-4 w-4" />
             </div>
-            <div>
-              <div className="flex items-center gap-2.5">
-                <h1 className="font-serif text-xl font-semibold tracking-tight text-[#141413]">
-                  InvoiceGuard
-                </h1>
-                <span className="rounded border border-stone-200 bg-[#FAF8F5] px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-wider text-stone-600">
-                  Editorial Audit Desk
-                </span>
-              </div>
-              <p className="text-xs text-stone-500">
-                Source-grounded extraction · Deterministic ledger verification ·
-                Audited sign-off
-              </p>
+            <div className="flex items-center gap-2.5">
+              <span className="font-serif text-xl font-semibold tracking-tight text-[#141413]">
+                InvoiceGuard
+              </span>
+              <span className="hidden rounded border border-stone-200 bg-white px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-stone-600 sm:inline-block">
+                Editorial Audit Desk
+              </span>
             </div>
-          </div>
+          </Link>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            {/* Live API Connection Pill */}
-            <div className="flex items-center gap-1.5 rounded-full border border-stone-200 bg-[#FAF8F5] px-3 py-1 font-mono text-[11px] text-stone-700">
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  backendOnline === true
-                    ? "bg-emerald-500"
-                    : backendOnline === false
-                    ? "bg-red-500"
-                    : "bg-stone-400"
-                }`}
-              />
-              {backendOnline === true
-                ? "FastAPI Connected"
-                : backendOnline === false
-                ? "Backend Offline"
-                : "Checking API..."}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                setRagQuestion(undefined);
-                setRagOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-3.5 py-2 text-xs font-medium text-stone-800 shadow-2xs transition hover:bg-stone-100"
+          <nav className="flex items-center gap-2 sm:gap-3">
+            <Link
+              href="/add-invoice"
+              className="hidden rounded-lg px-3 py-2 text-xs font-medium text-stone-700 transition hover:bg-stone-200/60 hover:text-stone-950 sm:inline-flex"
             >
-              <BookOpen className="h-3.5 w-3.5 text-amber-800" />
-              Policy Knowledge Base
-            </button>
-
-            <button
-              type="button"
-              onClick={() => loadListAndSelect()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 bg-[#FAF8F5] px-2.5 py-2 text-xs text-stone-700 transition hover:bg-stone-200/70"
-              title="Refresh audit ledger"
+              Add Invoice
+            </Link>
+            <Link
+              href="/policy"
+              className="hidden rounded-lg px-3 py-2 text-xs font-medium text-stone-700 transition hover:bg-stone-200/60 hover:text-stone-950 sm:inline-flex"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-            </button>
-          </div>
+              Policy
+            </Link>
+            <Link
+              href="/dashboard"
+              className="inline-flex items-center gap-2 rounded-lg bg-[#1C1B19] px-4 py-2 text-xs font-medium text-white shadow-2xs transition hover:bg-stone-800"
+            >
+              Open Dashboard
+              <ArrowRight className="h-3.5 w-3.5 text-amber-300" />
+            </Link>
+          </nav>
         </div>
       </header>
 
-      {/* Main Workspace */}
-      <main className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col gap-6 px-6 py-6">
-        {uploadSuccess && (
-          <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-300 bg-emerald-50/95 px-4 py-3 text-xs font-medium text-emerald-950 shadow-2xs">
-            <div className="flex items-center gap-2">
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
-              <span>{uploadSuccess}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setUploadSuccess(null)}
-              className="font-mono text-[11px] text-emerald-800 underline underline-offset-2 hover:text-emerald-950"
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
-
-        {/* Top Strip: Dropzone + Ledger Telemetry */}
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-          <label
-            onDragOver={(e) => {
-              e.preventDefault();
-              if (!uploading) setDragOver(true);
-            }}
-            onDragLeave={() => setDragOver(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDragOver(false);
-              if (uploading) return;
-              const f = e.dataTransfer.files?.[0];
-              if (f) handleFileUpload(f);
-            }}
-            className={`flex items-center justify-between gap-4 rounded-xl border border-dashed px-5 py-4 transition lg:col-span-5 ${
-              uploading
-                ? "cursor-not-allowed border-amber-300 bg-amber-50/50 opacity-85"
-                : dragOver
-                ? "cursor-pointer border-amber-700 bg-amber-50/80"
-                : "cursor-pointer border-stone-300 bg-white hover:border-stone-500 shadow-2xs"
-            }`}
-          >
-            <div className="flex items-center gap-3.5">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-stone-200 bg-[#FAF8F5] text-stone-800">
-                {uploading ? (
-                  <Loader2 className="h-5 w-5 animate-spin text-amber-700" />
-                ) : (
-                  <UploadCloud className="h-5 w-5" />
-                )}
-              </div>
-              <div>
-                <p className="text-xs font-semibold text-[#141413]">
-                  {uploading
-                    ? "Checking Duplicates & Extracting Invoice..."
-                    : "Ingest Vendor Invoice (PDF, PNG, JPG, WEBP)"}
-                </p>
-                <p className="mt-0.5 text-[11px] text-stone-500">
-                  Drag & drop or click to upload · Max 10 MB
-                </p>
-              </div>
-            </div>
-            <span className="shrink-0 rounded-lg bg-[#141413] px-3 py-1.5 text-xs font-medium text-white shadow-2xs">
-              {uploading ? "Processing" : "Select File"}
-            </span>
-            <input
-              type="file"
-              accept=".pdf,.png,.jpg,.jpeg,.webp"
-              disabled={uploading}
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleFileUpload(f);
-                e.target.value = "";
-              }}
-              className="hidden"
-            />
-          </label>
-
-          {/* Telemetry Cards */}
-          <div className="grid grid-cols-3 gap-3.5 lg:col-span-7">
-            <div className="rounded-xl border border-stone-200/90 bg-white px-4.5 py-3.5 shadow-2xs">
-              <div className="flex items-center justify-between text-xs text-stone-500">
-                <span>Flagged / Duplicate</span>
-                <FileWarning className="h-4 w-4 text-amber-700" />
-              </div>
-              <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-amber-900">
-                {metrics.attention}
+      <main>
+        {/* Hero Section */}
+        <section className="mx-auto max-w-6xl px-5 pt-14 pb-16 sm:px-8 sm:pt-20 sm:pb-24">
+          <div className="grid grid-cols-1 items-center gap-10 lg:grid-cols-12">
+            <div className="space-y-6 lg:col-span-7">
+              <p className="font-mono text-[11px] font-medium uppercase tracking-[0.18em] text-stone-500">
+                Pre-Payment Invoice Audit & Verification
               </p>
+
+              <h1 className="font-serif text-4xl leading-[1.12] font-semibold tracking-tight text-[#141413] sm:text-5xl lg:text-[3.5rem]">
+                Check vendor invoices before payment goes out.
+              </h1>
+
+              <p className="max-w-xl text-sm leading-relaxed text-stone-600 sm:text-base">
+                Catch arithmetic mismatches, missing details, ungrounded fields,
+                and duplicate invoices in one place. Review alongside the
+                original document and fix issues before sign-off.
+              </p>
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <Link
+                  href="/dashboard"
+                  className="inline-flex items-center gap-2 rounded-xl bg-[#1C1B19] px-5 py-3 text-xs font-medium text-white shadow-xs transition hover:bg-stone-800 sm:text-sm"
+                >
+                  Open Dashboard
+                  <ArrowRight className="h-4 w-4 text-amber-300" />
+                </Link>
+                <Link
+                  href="/add-invoice"
+                  className="inline-flex items-center gap-2 rounded-xl border border-stone-300 bg-white px-5 py-3 text-xs font-medium text-stone-900 shadow-2xs transition hover:bg-stone-50 sm:text-sm"
+                >
+                  <Plus className="h-4 w-4" />
+                  Add Invoice
+                </Link>
+              </div>
             </div>
 
-            <div className="rounded-xl border border-stone-200/90 bg-white px-4.5 py-3.5 shadow-2xs">
-              <div className="flex items-center justify-between text-xs text-stone-500">
-                <span>Ready for Review</span>
-                <FileCheck className="h-4 w-4 text-sky-700" />
-              </div>
-              <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-sky-900">
-                {metrics.ready}
-              </p>
-            </div>
+            {/* Right Preview Card */}
+            <div className="lg:col-span-5">
+              <div className="rounded-2xl border border-stone-200/90 bg-white p-6 shadow-xs">
+                <div className="flex items-center justify-between border-b border-stone-100 pb-3.5">
+                  <span className="font-serif text-base font-semibold text-[#141413]">
+                    Audit Desk Workflow
+                  </span>
+                  <span className="font-mono text-[10px] uppercase tracking-wider text-stone-500">
+                    Multi-Page
+                  </span>
+                </div>
 
-            <div className="rounded-xl border border-stone-200/90 bg-white px-4.5 py-3.5 shadow-2xs">
-              <div className="flex items-center justify-between text-xs text-stone-500">
-                <span>Audited & Approved</span>
-                <ShieldCheck className="h-4 w-4 text-emerald-700" />
+                <div className="mt-4 space-y-3.5 text-xs">
+                  <div className="flex items-start gap-3 rounded-xl border border-stone-200/70 bg-[#FAF8F5]/70 p-3.5">
+                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-stone-200 bg-white text-stone-800">
+                      <FileSearch className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <p className="font-semibold text-[#141413]">
+                        Source Grounding & Extraction
+                      </p>
+                      <p className="mt-0.5 leading-relaxed text-stone-600">
+                        Extracts vendor, dates, tax, discounts, totals, and line
+                        items with source quote tracking.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-3 rounded-xl border border-stone-200/70 bg-[#FAF8F5]/70 p-3.5">
+                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-200 bg-amber-50 text-amber-800">
+                      <ShieldCheck className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <p className="font-semibold text-[#141413]">
+                        Deterministic Verification Ledger
+                      </p>
+                      <p className="mt-0.5 leading-relaxed text-stone-600">
+                        Surfaces critical failures and warnings first across line
+                        items, subtotals, totals, dates, and duplicates.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-3 rounded-xl border border-stone-200/70 bg-[#FAF8F5]/70 p-3.5">
+                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800">
+                      <Lock className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <p className="font-semibold text-[#141413]">
+                        Controlled Approval & Policy Q&A
+                      </p>
+                      <p className="mt-0.5 leading-relaxed text-stone-600">
+                        Locks approval on unresolved critical checks unless
+                        re-verified or overridden with a required reason.
+                      </p>
+                    </div>
+                  </div>
+                </div>
               </div>
-              <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-emerald-900">
-                {metrics.approved}
-              </p>
             </div>
           </div>
-        </div>
+        </section>
 
-        {/* Main Grid: Queue Sidebar + Editorial Audit Desk */}
-        <div className="grid flex-1 grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Left Queue Sidebar (3 cols) */}
-          <aside className="flex flex-col rounded-xl border border-stone-200/90 bg-white shadow-xs lg:col-span-3">
-            <div className="border-b border-stone-200 p-3.5">
-              <div className="flex items-center justify-between">
-                <h2 className="font-serif text-base font-medium text-[#141413]">
-                  Audit Queue
-                </h2>
-                <span className="font-mono text-[11px] text-stone-500">
-                  {filteredInvoices.length} / {invoices.length}
+        {/* How It Works — Three Steps */}
+        <section className="border-y border-stone-200/80 bg-white py-16 sm:py-20">
+          <div className="mx-auto max-w-6xl px-5 sm:px-8">
+            <div className="max-w-2xl">
+              <p className="font-mono text-[11px] font-medium uppercase tracking-[0.18em] text-stone-500">
+                How It Works
+              </p>
+              <h2 className="mt-2 font-serif text-2xl font-semibold tracking-tight text-[#141413] sm:text-3xl">
+                Three steps from upload to sign-off
+              </h2>
+            </div>
+
+            <div className="mt-10 grid grid-cols-1 gap-6 md:grid-cols-3">
+              <div className="rounded-2xl border border-stone-200/90 bg-[#FAF8F5] p-6">
+                <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-[#1C1B19] font-mono text-xs font-semibold text-amber-300">
+                  1
                 </span>
-              </div>
-
-              {/* Search box */}
-              <div className="relative mt-2.5">
-                <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-stone-400" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search vendor or invoice #..."
-                  className="w-full rounded-lg border border-stone-200 bg-[#FAF8F5] py-1.5 pr-2.5 pl-8 text-xs text-stone-900 placeholder:text-stone-400 focus:border-stone-800 focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              {/* Status filter pills */}
-              <div className="mt-2.5 flex flex-wrap gap-1">
-                {STATUS_FILTERS.map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => setStatusFilter(st)}
-                    className={`rounded-full px-2.5 py-0.5 text-[10px] font-medium transition ${
-                      statusFilter === st
-                        ? "bg-[#141413] text-white"
-                        : "bg-stone-100 text-stone-600 hover:bg-stone-200"
-                    }`}
-                  >
-                    {st}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="max-h-[780px] flex-1 divide-y divide-stone-100 overflow-y-auto">
-              {loadingList ? (
-                <div className="flex items-center justify-center gap-2 py-12 text-xs text-stone-400">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  Loading audit queue...
-                </div>
-              ) : filteredInvoices.length === 0 ? (
-                <div className="p-6 text-center text-xs leading-relaxed text-stone-500">
-                  No invoices match the active filter. Upload a PDF or image
-                  above to begin auditing.
-                </div>
-              ) : (
-                filteredInvoices.map((inv) => {
-                  const active = inv.id === selectedId;
-                  return (
-                    <button
-                      key={inv.id}
-                      type="button"
-                      onClick={() => handleSelectInvoice(inv.id)}
-                      className={`w-full px-4 py-3 text-left transition ${
-                        active
-                          ? "border-l-2 border-l-[#141413] bg-[#FAF8F5]"
-                          : "hover:bg-stone-50"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <p className="truncate text-xs font-semibold text-[#141413]">
-                          {inv.vendor_name || inv.file_name}
-                        </p>
-                        <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-stone-900">
-                          {inv.total_amount !== null
-                            ? `${inv.currency} ${Number(
-                                inv.total_amount
-                              ).toLocaleString("en-US", {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}`
-                            : "—"}
-                        </span>
-                      </div>
-                      <div className="mt-1.5 flex items-center justify-between gap-2">
-                        <span className="truncate font-mono text-[10px] text-stone-500">
-                          {inv.invoice_number || "No Inv #"}
-                        </span>
-                        <InvoiceStatusBadge status={inv.status} compact />
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </aside>
-
-          {/* Main Split-Pane Audit Workspace (9 cols) */}
-          <div className="lg:col-span-9">
-            {loadingDetail ? (
-              <div className="flex h-96 items-center justify-center gap-2 rounded-xl border border-stone-200 bg-white text-xs text-stone-500 shadow-xs">
-                <Loader2 className="h-4 w-4 animate-spin text-amber-700" />
-                Loading invoice ledger & deterministic verification logs...
-              </div>
-            ) : selectedDetail ? (
-              <AuditWorkspace
-                invoice={selectedDetail}
-                onUpdated={handleInvoiceUpdated}
-                onDelete={handleDeleteInvoice}
-                onOpenPolicyCheck={(q) => {
-                  setRagQuestion(q);
-                  setRagOpen(true);
-                }}
-              />
-            ) : (
-              <div className="flex h-96 flex-col items-center justify-center rounded-xl border border-dashed border-stone-300 bg-white p-8 text-center shadow-2xs">
-                <ShieldCheck className="h-10 w-10 text-stone-300" />
-                <h3 className="mt-3 font-serif text-lg font-medium text-stone-800">
-                  Editorial Audit Desk Ready
+                <h3 className="mt-4 font-serif text-lg font-semibold text-[#141413]">
+                  Upload what you have
                 </h3>
-                <p className="mt-1 max-w-md text-xs leading-relaxed text-stone-500">
-                  Upload a vendor invoice above to extract structured attributes,
-                  verify verbatim source-quote grounding, run deterministic math
-                  checks, and record audited sign-offs.
+                <p className="mt-2 text-xs leading-relaxed text-stone-600 sm:text-sm">
+                  Drop a PDF or image invoice—or upload multiple files at once—on
+                  the Add Invoice page to start extraction and verification.
                 </p>
               </div>
-            )}
+
+              <div className="rounded-2xl border border-stone-200/90 bg-[#FAF8F5] p-6">
+                <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-[#1C1B19] font-mono text-xs font-semibold text-amber-300">
+                  2
+                </span>
+                <h3 className="mt-4 font-serif text-lg font-semibold text-[#141413]">
+                  See what is wrong, and why
+                </h3>
+                <p className="mt-2 text-xs leading-relaxed text-stone-600 sm:text-sm">
+                  Inspect critical issues, warnings, duplicate flags, and field
+                  grounding side by side with the original document preview.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-stone-200/90 bg-[#FAF8F5] p-6">
+                <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-[#1C1B19] font-mono text-xs font-semibold text-amber-300">
+                  3
+                </span>
+                <h3 className="mt-4 font-serif text-lg font-semibold text-[#141413]">
+                  Fix, override, or sign off
+                </h3>
+                <p className="mt-2 text-xs leading-relaxed text-stone-600 sm:text-sm">
+                  Correct fields or line items and click Save & Re-Verify, reject
+                  invalid bills, or approve with a recorded audit decision.
+                </p>
+              </div>
+            </div>
           </div>
-        </div>
+        </section>
+
+        {/* Capabilities Grid ("What's Included") */}
+        <section className="mx-auto max-w-6xl px-5 py-16 sm:px-8 sm:py-20">
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <div>
+              <p className="font-mono text-[11px] font-medium uppercase tracking-[0.18em] text-stone-500">
+                Workspace Capabilities
+              </p>
+              <h2 className="mt-2 font-serif text-2xl font-semibold tracking-tight text-[#141413] sm:text-3xl">
+                Every tool in one audit desk
+              </h2>
+            </div>
+            <Link
+              href="/dashboard"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-stone-800 transition hover:underline"
+            >
+              Go to Dashboard <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
+          </div>
+
+          <div className="mt-8 grid grid-cols-1 gap-5 md:grid-cols-3">
+            {/* Column 1 */}
+            <div className="rounded-2xl border border-stone-200/90 bg-white p-6 shadow-2xs">
+              <div className="flex items-center gap-2.5">
+                <Layers className="h-4 w-4 text-amber-800" />
+                <h3 className="font-serif text-base font-semibold text-[#141413]">
+                  Ingest & Queue
+                </h3>
+              </div>
+              <p className="mt-1.5 text-xs text-stone-500">
+                Bring invoices in and track status across your ledger.
+              </p>
+              <ul className="mt-4 space-y-3 border-t border-stone-100 pt-4 text-xs">
+                <li>
+                  <Link href="/add-invoice" className="font-semibold text-[#141413] hover:underline">
+                    Multi-file invoice upload
+                  </Link>
+                  <p className="mt-0.5 text-stone-600">
+                    Process PDFs and images independently with per-file results.
+                  </p>
+                </li>
+                <li>
+                  <Link href="/dashboard" className="font-semibold text-[#141413] hover:underline">
+                    Status overview & filters
+                  </Link>
+                  <p className="mt-0.5 text-stone-600">
+                    Search vendors or invoice numbers and filter by audit status.
+                  </p>
+                </li>
+                <li>
+                  <p className="font-semibold text-[#141413]">
+                    Duplicate detection
+                  </p>
+                  <p className="mt-0.5 text-stone-600">
+                    Catches duplicate uploads and flags potential duplicates.
+                  </p>
+                </li>
+              </ul>
+            </div>
+
+            {/* Column 2 */}
+            <div className="rounded-2xl border border-stone-200/90 bg-white p-6 shadow-2xs">
+              <div className="flex items-center gap-2.5">
+                <ShieldCheck className="h-4 w-4 text-emerald-700" />
+                <h3 className="font-serif text-base font-semibold text-[#141413]">
+                  Verification & Grounding
+                </h3>
+              </div>
+              <p className="mt-1.5 text-xs text-stone-500">
+                Separate deterministic rules from source quote evidence.
+              </p>
+              <ul className="mt-4 space-y-3 border-t border-stone-100 pt-4 text-xs">
+                <li>
+                  <p className="font-semibold text-[#141413]">
+                    Deterministic verification ledger
+                  </p>
+                  <p className="mt-0.5 text-stone-600">
+                    Checks required fields, line math, subtotals, totals, and dates.
+                  </p>
+                </li>
+                <li>
+                  <p className="font-semibold text-[#141413]">
+                    Source grounding audit
+                  </p>
+                  <p className="mt-0.5 text-stone-600">
+                    Shows verbatim source quotes and grounded vs. unverified fields.
+                  </p>
+                </li>
+                <li>
+                  <p className="font-semibold text-[#141413]">
+                    Editable line items & totals
+                  </p>
+                  <p className="mt-0.5 text-stone-600">
+                    Adjust values, match totals, and run Save & Re-Verify.
+                  </p>
+                </li>
+              </ul>
+            </div>
+
+            {/* Column 3 */}
+            <div className="rounded-2xl border border-stone-200/90 bg-white p-6 shadow-2xs">
+              <div className="flex items-center gap-2.5">
+                <BookOpen className="h-4 w-4 text-stone-800" />
+                <h3 className="font-serif text-base font-semibold text-[#141413]">
+                  Policy & Sign-Off
+                </h3>
+              </div>
+              <p className="mt-1.5 text-xs text-stone-500">
+                Check policy rules and complete controlled reviews.
+              </p>
+              <ul className="mt-4 space-y-3 border-t border-stone-100 pt-4 text-xs">
+                <li>
+                  <Link href="/policy" className="font-semibold text-[#141413] hover:underline">
+                    Policy & contract Q&A
+                  </Link>
+                  <p className="mt-0.5 text-stone-600">
+                    Upload reference documents and ask cited policy questions.
+                  </p>
+                </li>
+                <li>
+                  <p className="font-semibold text-[#141413]">
+                    Approval lock & override
+                  </p>
+                  <p className="mt-0.5 text-stone-600">
+                    Requires a mandatory reason to override critical failures.
+                  </p>
+                </li>
+                <li>
+                  <p className="font-semibold text-[#141413]">
+                    Approve, reject, or reopen
+                  </p>
+                  <p className="mt-0.5 text-stone-600">
+                    Record reviewer audit notes and inspect audit history.
+                  </p>
+                </li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        {/* FAQ Section */}
+        <section className="border-t border-stone-200/80 bg-white py-16 sm:py-20">
+          <div className="mx-auto max-w-4xl px-5 sm:px-8">
+            <h2 className="font-serif text-2xl font-semibold tracking-tight text-[#141413] sm:text-3xl">
+              Frequently asked questions
+            </h2>
+
+            <div className="mt-8 divide-y divide-stone-200/80 rounded-2xl border border-stone-200/90 bg-[#FAF8F5]">
+              {FAQ_ITEMS.map((item, idx) => {
+                const isOpen = openFaq === idx;
+                return (
+                  <div key={item.q} className="px-5 py-4">
+                    <button
+                      type="button"
+                      onClick={() => setOpenFaq(isOpen ? null : idx)}
+                      className="flex w-full items-center justify-between gap-4 text-left text-xs font-semibold text-[#141413] sm:text-sm"
+                    >
+                      <span>{item.q}</span>
+                      <ChevronDown
+                        className={`h-4 w-4 shrink-0 text-stone-500 transition-transform ${
+                          isOpen ? "rotate-180" : ""
+                        }`}
+                      />
+                    </button>
+                    {isOpen && (
+                      <p className="mt-2.5 pr-6 text-xs leading-relaxed text-stone-600 sm:text-sm">
+                        {item.a}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+
+        {/* Bottom CTA Strip */}
+        <section className="border-t border-stone-200/80 bg-[#FAF8F5] py-14">
+          <div className="mx-auto flex max-w-4xl flex-col items-center px-5 text-center sm:px-8">
+            <CheckCircle2 className="h-7 w-7 text-emerald-700" />
+            <h2 className="mt-3 font-serif text-2xl font-semibold tracking-tight text-[#141413] sm:text-3xl">
+              Start reviewing invoices with full audit visibility
+            </h2>
+            <p className="mt-2 max-w-lg text-xs leading-relaxed text-stone-600 sm:text-sm">
+              Open the dashboard to monitor your queue or upload a new invoice
+              to inspect its verification and source grounding results.
+            </p>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+              <Link
+                href="/dashboard"
+                className="inline-flex items-center gap-2 rounded-xl bg-[#1C1B19] px-5 py-2.5 text-xs font-medium text-white shadow-xs transition hover:bg-stone-800 sm:text-sm"
+              >
+                Open Dashboard
+                <ArrowRight className="h-4 w-4 text-amber-300" />
+              </Link>
+              <Link
+                href="/policy"
+                className="inline-flex items-center gap-2 rounded-xl border border-stone-300 bg-white px-5 py-2.5 text-xs font-medium text-stone-900 shadow-2xs transition hover:bg-stone-50 sm:text-sm"
+              >
+                Explore Policy KB
+              </Link>
+            </div>
+          </div>
+        </section>
       </main>
 
-      {/* Slide-over Policy & Contract RAG Drawer */}
-      <KnowledgeBaseDrawer
-        open={ragOpen}
-        onClose={() => setRagOpen(false)}
-        activeInvoiceId={selectedDetail?.id}
-        activeVendorName={selectedDetail?.vendor_name}
-        initialQuestion={ragQuestion}
-      />
-
-      {/* Duplicate Invoice Prevention Modal */}
-      <DuplicateInvoiceModal
-        open={duplicateModal.open}
-        existingInvoice={duplicateModal.existingInvoice}
-        summaryMessage={duplicateModal.message}
-        onClose={() =>
-          setDuplicateModal({ open: false, existingInvoice: null })
-        }
-        onViewExisting={handleViewExistingInvoice}
-      />
-
-      {/* Friendly Upload / Network Notice Modal */}
-      <FriendlyNoticeModal
-        open={noticeModal.open}
-        title={noticeModal.title}
-        message={noticeModal.message}
-        severity={noticeModal.severity}
-        onClose={() => setNoticeModal((prev) => ({ ...prev, open: false }))}
-      />
+      {/* Footer */}
+      <footer className="border-t border-stone-200/80 bg-white py-6 text-center text-xs text-stone-500">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-5 sm:px-8">
+          <span className="font-serif font-medium text-stone-700">
+            InvoiceGuard · Editorial Audit Desk
+          </span>
+          <div className="flex items-center gap-5">
+            <Link href="/dashboard" className="hover:text-stone-900">
+              Dashboard
+            </Link>
+            <Link href="/add-invoice" className="hover:text-stone-900">
+              Add Invoice
+            </Link>
+            <Link href="/policy" className="hover:text-stone-900">
+              Policy
+            </Link>
+          </div>
+        </div>
+      </footer>
     </div>
   );
 }
