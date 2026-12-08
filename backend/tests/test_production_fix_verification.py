@@ -1,10 +1,15 @@
 from decimal import Decimal
+import io
+import json
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 import fitz
+from PIL import Image, ImageDraw
 import pytest
 from fastapi import HTTPException
 
 from app.config import get_settings
+from app.services.document_processor import process_document
 from app.services.llm_extractor import extract_invoice_data
 from app.services.verification_engine import run_invoice_verification
 from app.utils.file_validator import validate_uploaded_file
@@ -179,11 +184,8 @@ def test_upload_limit_10mb_and_corrupted_file_checks():
         validate_uploaded_file("broken.pdf", b"%PDF-1.4\ncorrupted-content")
     assert exc_corrupt.value.status_code == 400
 
-def test_real_synthetic_pdf_amount_due_and_subtotal_discrepancy():
-    import json
-    from pathlib import Path
-    from app.services.document_processor import process_document
 
+def test_real_synthetic_pdf_amount_due_and_subtotal_discrepancy():
     pdf_path = Path("/Users/suryamkandapu/Downloads/InvoiceGuard_Synthetic_Validation_Invoice.pdf")
     if not pdf_path.is_file():
         pytest.skip("Real synthetic validation PDF not present at expected path")
@@ -253,3 +255,78 @@ def test_real_synthetic_pdf_amount_due_and_subtotal_discrepancy():
     assert by_name["subtotal_math"].details["difference"] == "3.50"
     assert by_name["grand_total_math"].status == "pass"
     assert summary.overall_status == "flagged"
+
+
+def test_webp_image_ocr_and_vendor_header_extraction():
+    from PIL import ImageFont
+
+    img = Image.new("RGB", (2200, 1200), "white")
+    draw = ImageDraw.Draw(img)
+    font = None
+    for font_path in (
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ):
+        if Path(font_path).is_file():
+            try:
+                font = ImageFont.truetype(font_path, size=36)
+                break
+            except Exception:
+                pass
+    if font is None:
+        font = ImageFont.load_default()
+
+    lines = [
+        "TERRAFORM OFFICE SUPPLIES",
+        "GSTIN: 36AABCT4821Q1Z5 | 24 Lake View Road, Hyderabad, Telangana 500081, India",
+        "TAX INVOICE",
+        "Invoice Number: TOS-2026-1208",
+        "Invoice Date: 08 January 2027",
+        "Due Date: 07 February 2027",
+        "Purchase Order: PO-CC-2026-118",
+        "Currency: INR",
+        "AMOUNT DUE: 19,470.00",
+    ]
+    y = 60
+    for line in lines:
+        draw.text((80, y), line, fill="black", font=font)
+        y += 85
+
+    buf = io.BytesIO()
+    img.save(buf, format="WEBP", quality=95)
+    processed = process_document(buf.getvalue(), "image/webp")
+
+    assert processed.extraction_method == "ocr"
+    assert processed.has_usable_text is True
+    assert len(processed.raw_text.strip()) > 20
+
+    raw_for_llm = "\n".join(lines)
+    payload = json.dumps({
+        "vendor_name": {"value": "TERRAFORM OFFICE SUPPLIES", "source_text": "TERRAFORM OFFICE SUPPLIES"},
+        "vendor_address": {"value": "24 Lake View Road, Hyderabad, Telangana 500081, India", "source_text": "24 Lake View Road, Hyderabad, Telangana 500081, India"},
+        "tax_id": {"value": "36AABCT4821Q1Z5", "source_text": "36AABCT4821Q1Z5"},
+        "invoice_number": {"value": "TOS-2026-1208", "source_text": "Invoice Number: TOS-2026-1208"},
+        "invoice_date": {"value": "2027-01-08", "source_text": "Invoice Date: 08 January 2027"},
+        "due_date": {"value": "2027-02-07", "source_text": "Due Date: 07 February 2027"},
+        "purchase_order_number": {"value": "PO-CC-2026-118", "source_text": "Purchase Order: PO-CC-2026-118"},
+        "currency": {"value": "INR", "source_text": "Currency: INR"},
+        "subtotal": {"value": None, "source_text": None},
+        "tax_amount": {"value": None, "source_text": None},
+        "discount_amount": {"value": None, "source_text": None},
+        "total_amount": {"value": None, "source_text": None},
+        "amount_due": {"value": 19470.00, "source_text": "AMOUNT DUE: 19,470.00"},
+        "line_items": [],
+    })
+
+    with patch("app.services.llm_extractor.call_groq_json", return_value=payload):
+        extracted, err = extract_invoice_data(raw_for_llm)
+
+    assert err is None
+    assert extracted is not None
+    assert extracted.vendor_name.value == "TERRAFORM OFFICE SUPPLIES"
+    assert extracted.vendor_name.verified is True
+    assert extracted.invoice_number.value == "TOS-2026-1208"
+    assert extracted.invoice_number.verified is True
+    assert extracted.total_amount.value == Decimal("19470.00")
+    assert extracted.total_amount.verified is True

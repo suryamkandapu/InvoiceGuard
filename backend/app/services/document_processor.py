@@ -33,7 +33,7 @@ def process_document(file_bytes: bytes, mime_type: str) -> ProcessedDocument:
     Extract page-wise text from a PDF (digital, scanned, or hybrid) or image.
     Never silently discards pages.
     """
-    if mime_type in ("image/png", "image/jpeg"):
+    if mime_type in ("image/png", "image/jpeg", "image/webp"):
         text = extract_text_from_image_bytes(file_bytes)
         pages = [PageText(page_number=1, text=text, method="ocr")]
         raw_text = f"--- Page 1 ---\n{text}" if text else ""

@@ -24,7 +24,8 @@ EXTRACTION RULES:
 6. For "total_amount": map any final invoice total label—including "Total", "Grand Total", "Amount Due", "Total Due", "Invoice Total", "Balance Due", or "Net Amount Payable"—to "total_amount" with the exact verbatim line/snippet in "source_text". Do NOT populate "total_amount" by adding subtotal and tax if no total label/amount is explicitly stated. If multiple conflicting final totals appear ambiguously without a clear final total, set "value" to null and explain the ambiguity in "warning" rather than guessing.
 7. For "amount_due": when an explicit "Amount Due", "Total Due", or "Balance Due" figure appears, extract it with its exact "source_text".
 8. For "discount_amount": extract any explicit invoice-level discount, rebate, or promotional deduction as a NON-NEGATIVE plain number (e.g., if the invoice shows "Discount -$76.00" or "Discount (10%): -$50.00", return value 76.00 or 50.00 and copy the exact line into "source_text"). If the invoice explicitly states "$0.00" discount, return 0.00. If no discount is mentioned or the discount amount is unreadable, set both "value" and "source_text" to null.
-9. Output ONLY valid JSON matching the exact schema requested. No markdown fences or commentary."""
+9. Output ONLY valid JSON matching the exact schema requested. No markdown fences or commentary.
+10. For "vendor_name": extract the issuing seller/supplier company name (typically the prominent header at the top of the invoice above "INVOICE" / "TAX INVOICE" / "GSTIN" / "Tax ID", or in a vendor/supplier block)—never the buyer/recipient in "Bill To" / "Ship To". For metadata fields like "invoice_number", "invoice_date", "due_date", "purchase_order_number", and "currency", check both labeled lines and multi-column invoice header tables."""
 
 JSON_SCHEMA_GUIDE = """Return valid JSON with this exact structure:
 {
