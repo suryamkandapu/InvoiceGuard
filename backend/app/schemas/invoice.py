@@ -1,6 +1,6 @@
 from datetime import date
 from decimal import Decimal
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -84,12 +84,27 @@ class HumanReviewRequest(BaseModel):
     line_items: Optional[List[LineItemUpdate]] = None
 
 
+class PaymentStatusUpdateRequest(BaseModel):
+    payment_status: Literal["unpaid", "paid"]
+
+
+class PaginatedInvoicesResponse(BaseModel):
+    items: List[Dict[str, Any]]
+    page: int
+    limit: int
+    total: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
 class InvoiceDetailResponse(BaseModel):
     id: str
     file_name: str
     file_url: Optional[str] = None
     mime_type: Optional[str] = None
     status: str
+    payment_status: str = "unpaid"
     vendor_name: Optional[str] = None
     vendor_tax_id: Optional[str] = None
     invoice_number: Optional[str] = None

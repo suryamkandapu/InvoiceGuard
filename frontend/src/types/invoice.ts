@@ -7,6 +7,8 @@ export type InvoiceStatus =
   | "Rejected"
   | string;
 
+export type PaymentStatus = "unpaid" | "paid";
+
 export type CheckSeverity = "pass" | "warning" | "critical" | string;
 
 export interface VerificationLog {
@@ -47,8 +49,19 @@ export interface InvoiceSummary {
   currency: string;
   total_amount: number | null;
   status: InvoiceStatus;
+  payment_status?: PaymentStatus | string;
   created_at: string;
   updated_at: string;
+}
+
+export interface PaginatedInvoicesResponse {
+  items: InvoiceSummary[];
+  page: number;
+  limit: number;
+  total: number;
+  total_pages: number;
+  has_next: boolean;
+  has_prev: boolean;
 }
 
 export interface InvoiceDetail {
@@ -57,6 +70,7 @@ export interface InvoiceDetail {
   file_url: string | null;
   mime_type: string | null;
   status: InvoiceStatus;
+  payment_status?: PaymentStatus | string;
   vendor_name: string | null;
   vendor_tax_id: string | null;
   invoice_number: string | null;
@@ -111,6 +125,7 @@ export interface DuplicateInvoiceInfo {
   currency: string;
   total_amount: number | null;
   status: InvoiceStatus;
+  payment_status?: PaymentStatus | string;
   match_type?: "file_hash" | "vendor_invoice_number" | string;
 }
 

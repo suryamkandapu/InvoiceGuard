@@ -1,12 +1,18 @@
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
-from app.schemas.invoice import HumanReviewRequest, InvoiceDetailResponse
+from app.schemas.invoice import (
+    HumanReviewRequest,
+    InvoiceDetailResponse,
+    PaginatedInvoicesResponse,
+    PaymentStatusUpdateRequest,
+)
 from app.services.invoice_service import (
     apply_human_review,
     delete_invoice,
     get_invoice_detail,
-    list_invoices,
+    list_invoices_paginated,
     process_and_store_invoice,
+    update_invoice_payment_status,
 )
 
 router = APIRouter(prefix="/invoices", tags=["Invoices"])
@@ -21,15 +27,40 @@ async def upload_invoice(file: UploadFile = File(...)) -> InvoiceDetailResponse:
     return process_and_store_invoice(file_name=file.filename, file_bytes=file_bytes)
 
 
-@router.get("", response_model=List[Dict[str, Any]])
+@router.get("", response_model=PaginatedInvoicesResponse)
 def get_invoices(
     status: Optional[str] = Query(
         default=None,
-        description="Optional filter: verified, needs_review, flagged, approved, rejected",
+        description="Optional review status filter",
     ),
-) -> List[Dict[str, Any]]:
-    """List all processed invoices ordered newest first."""
-    return list_invoices(status=status)
+    payment_status: Optional[str] = Query(
+        default=None,
+        description="Optional payment status filter: unpaid or paid",
+    ),
+    search: Optional[str] = Query(
+        default=None,
+        description="Optional search by vendor name, invoice number, or file name",
+    ),
+    page: int = Query(
+        default=1,
+        ge=1,
+        description="1-based page number",
+    ),
+    limit: int = Query(
+        default=10,
+        ge=1,
+        le=100,
+        description="Records per page (default 10)",
+    ),
+) -> PaginatedInvoicesResponse:
+    """List invoices ordered newest first with server-side filters and pagination."""
+    return list_invoices_paginated(
+        status=status,
+        payment_status=payment_status,
+        search=search,
+        page=page,
+        limit=limit,
+    )
 
 
 @router.get("/{invoice_id}", response_model=InvoiceDetailResponse)
@@ -45,6 +76,18 @@ def review_invoice(
 ) -> InvoiceDetailResponse:
     """Apply human corrections, re-verify math/duplicates, and update review status."""
     return apply_human_review(invoice_id=invoice_id, payload=payload)
+
+
+@router.patch("/{invoice_id}/payment-status", response_model=InvoiceDetailResponse)
+def patch_invoice_payment_status(
+    invoice_id: str,
+    payload: PaymentStatusUpdateRequest,
+) -> InvoiceDetailResponse:
+    """Update payment_status ('unpaid' | 'paid'), enforcing Approved status for Paid."""
+    return update_invoice_payment_status(
+        invoice_id=invoice_id,
+        payment_status=payload.payment_status,
+    )
 
 
 @router.delete("/{invoice_id}")

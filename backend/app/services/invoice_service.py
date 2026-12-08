@@ -1,3 +1,4 @@
+import math
 import re
 import threading
 import uuid
@@ -7,7 +8,11 @@ from typing import Any, Dict, List, Optional
 from fastapi import HTTPException
 from app.config import get_settings
 from app.database.supabase_client import get_supabase_client
-from app.schemas.invoice import HumanReviewRequest, InvoiceDetailResponse
+from app.schemas.invoice import (
+    HumanReviewRequest,
+    InvoiceDetailResponse,
+    PaginatedInvoicesResponse,
+)
 from app.services.document_processor import process_document
 from app.services.llm_extractor import extract_invoice_data
 from app.services.storage_service import create_signed_invoice_url, upload_invoice_file
@@ -19,6 +24,12 @@ from app.services.verification_engine import (
 from app.utils.file_validator import validate_uploaded_file
 
 _INVOICE_INGEST_LOCK = threading.Lock()
+
+INVOICE_SUMMARY_COLUMNS = (
+    "id, file_name, vendor_name, invoice_number, purchase_order_number, "
+    "invoice_date, due_date, currency, total_amount, status, payment_status, "
+    "created_at, updated_at"
+)
 
 
 def _num_to_float(val: Any) -> Optional[float]:
@@ -47,6 +58,20 @@ def _normalize_key(val: Optional[str]) -> Optional[str]:
     return cleaned or None
 
 
+def _normalize_payment_status(val: Optional[str]) -> Optional[str]:
+    if val is None:
+        return None
+    cleaned = val.strip().lower()
+    if not cleaned or cleaned == "all":
+        return None
+    if cleaned not in ("unpaid", "paid"):
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid payment_status. Allowed values are 'unpaid' and 'paid'.",
+        )
+    return cleaned
+
+
 def _build_existing_invoice_payload(existing: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "id": str(existing["id"]),
@@ -58,6 +83,7 @@ def _build_existing_invoice_payload(existing: Dict[str, Any]) -> Dict[str, Any]:
         "currency": existing.get("currency") or "USD",
         "total_amount": _num_to_float(existing.get("total_amount")),
         "status": existing.get("status") or "Ready for Review",
+        "payment_status": (existing.get("payment_status") or "unpaid").lower(),
         "match_type": existing.get("match_type") or "file_hash",
     }
 
@@ -121,7 +147,14 @@ def _map_status_to_db(status: Optional[str], checks: Optional[List[Any]] = None)
         return "Needs Attention"
     if lower in ("needs_attention", "needs attention", "warning"):
         return "Needs Attention"
-    if lower in ("verified", "ready_for_review", "ready for review", "needs_review", "needs review", "pass"):
+    if lower in (
+        "verified",
+        "ready_for_review",
+        "ready for review",
+        "needs_review",
+        "needs review",
+        "pass",
+    ):
         return "Ready for Review"
     return "Ready for Review"
 
@@ -189,7 +222,6 @@ def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetai
     validated = validate_uploaded_file(file_name, file_bytes)
     sb = get_supabase_client()
 
-    # Fast pre-check on SHA-256 hash BEFORE OCR, LLM, or Supabase Storage upload
     existing_by_hash = find_exact_duplicate_invoice(sb, file_hash=validated.file_hash)
     if existing_by_hash:
         _raise_duplicate_invoice_conflict(existing_by_hash)
@@ -284,7 +316,6 @@ def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetai
         ],
     }
 
-    # Atomic duplicate check + Storage upload + DB insert to prevent concurrent duplicate races
     with _INVOICE_INGEST_LOCK:
         existing_match = find_exact_duplicate_invoice(
             sb,
@@ -323,6 +354,7 @@ def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetai
             "extracted_fields": extracted_fields_meta,
             "field_sources": field_sources,
             "status": db_status,
+            "payment_status": "unpaid",
             **_serialize_header_for_db(header_fields),
         }
 
@@ -360,21 +392,91 @@ def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetai
     return get_invoice_detail(invoice_id)
 
 
+def list_invoices_paginated(
+    status: Optional[str] = None,
+    payment_status: Optional[str] = None,
+    search: Optional[str] = None,
+    page: int = 1,
+    limit: int = 10,
+) -> PaginatedInvoicesResponse:
+    """List invoices ordered newest first with server-side filters and pagination."""
+    if page < 1:
+        raise HTTPException(status_code=422, detail="page must be greater than or equal to 1.")
+    if limit < 1 or limit > 100:
+        raise HTTPException(status_code=422, detail="limit must be between 1 and 100.")
+
+    normalized_payment = _normalize_payment_status(payment_status)
+    normalized_status = (
+        _map_status_to_db(status.strip())
+        if status and status.strip() and status.strip().lower() != "all"
+        else None
+    )
+    search_term = (search or "").strip().lower()
+
+    sb = get_supabase_client()
+    query = (
+        sb.table("invoices")
+        .select(INVOICE_SUMMARY_COLUMNS)
+        .order("created_at", desc=True)
+    )
+    if normalized_status:
+        query = query.eq("status", normalized_status)
+    if normalized_payment:
+        query = query.eq("payment_status", normalized_payment)
+
+    res = query.execute()
+    rows: List[Dict[str, Any]] = [
+        {
+            **row,
+            "payment_status": (row.get("payment_status") or "unpaid").lower(),
+        }
+        for row in (res.data or [])
+    ]
+
+    if search_term:
+        rows = [
+            row
+            for row in rows
+            if search_term in (row.get("vendor_name") or "").lower()
+            or search_term in (row.get("invoice_number") or "").lower()
+            or search_term in (row.get("file_name") or "").lower()
+        ]
+
+    total = len(rows)
+    total_pages = max(1, math.ceil(total / limit)) if total > 0 else 1
+    start = (page - 1) * limit
+    end = start + limit
+    page_items = rows[start:end]
+
+    return PaginatedInvoicesResponse(
+        items=page_items,
+        page=page,
+        limit=limit,
+        total=total,
+        total_pages=total_pages,
+        has_next=page < total_pages,
+        has_prev=page > 1,
+    )
+
+
 def list_invoices(status: Optional[str] = None) -> List[Dict[str, Any]]:
     """List invoices ordered newest first, optionally filtered by status."""
     sb = get_supabase_client()
     query = (
         sb.table("invoices")
-        .select(
-            "id, file_name, vendor_name, invoice_number, purchase_order_number, "
-            "invoice_date, due_date, currency, total_amount, status, created_at, updated_at"
-        )
+        .select(INVOICE_SUMMARY_COLUMNS)
         .order("created_at", desc=True)
     )
-    if status and status.strip():
+    if status and status.strip() and status.strip().lower() != "all":
         query = query.eq("status", _map_status_to_db(status.strip()))
     res = query.execute()
-    return res.data or []
+    return [
+        {
+            **row,
+            "payment_status": (row.get("payment_status") or "unpaid").lower(),
+        }
+        for row in (res.data or [])
+    ]
 
 
 def get_invoice_detail(invoice_id: str) -> InvoiceDetailResponse:
@@ -423,6 +525,7 @@ def get_invoice_detail(invoice_id: str) -> InvoiceDetailResponse:
         file_url=file_url,
         mime_type=inv.get("mime_type"),
         status=inv.get("status", "Ready for Review"),
+        payment_status=(inv.get("payment_status") or "unpaid").lower(),
         vendor_name=inv.get("vendor_name"),
         vendor_tax_id=extracted_fields.get("vendor_tax_id"),
         invoice_number=inv.get("invoice_number"),
@@ -447,6 +550,68 @@ def get_invoice_detail(invoice_id: str) -> InvoiceDetailResponse:
         created_at=str(inv["created_at"]),
         updated_at=str(inv["updated_at"] or inv["created_at"]),
     )
+
+
+def update_invoice_payment_status(
+    invoice_id: str,
+    payment_status: str,
+) -> InvoiceDetailResponse:
+    """Update payment_status ('unpaid' | 'paid'), enforcing Approved status to mark Paid."""
+    target_payment_status = _normalize_payment_status(payment_status)
+    if target_payment_status is None:
+        raise HTTPException(
+            status_code=422,
+            detail="payment_status is required and must be 'unpaid' or 'paid'.",
+        )
+
+    sb = get_supabase_client()
+    inv_res = (
+        sb.table("invoices")
+        .select("id, status, payment_status")
+        .eq("id", invoice_id)
+        .limit(1)
+        .execute()
+    )
+    if not inv_res.data:
+        raise HTTPException(status_code=404, detail="Invoice not found.")
+
+    inv = inv_res.data[0]
+    current_review_status = (inv.get("status") or "").strip()
+    current_payment_status = (inv.get("payment_status") or "unpaid").strip().lower()
+
+    if target_payment_status == "paid" and current_review_status.lower() != "approved":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Only Approved invoices can be marked as Paid. "
+                f"Current review status is '{current_review_status}'."
+            ),
+        )
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if current_payment_status != target_payment_status:
+        try:
+            sb.table("review_actions").insert(
+                {
+                    "invoice_id": invoice_id,
+                    "action_type": "payment_status_change",
+                    "field_name": "payment_status",
+                    "old_value": current_payment_status,
+                    "new_value": target_payment_status,
+                    "reason": None,
+                }
+            ).execute()
+        except Exception:
+            pass
+
+    sb.table("invoices").update(
+        {
+            "payment_status": target_payment_status,
+            "updated_at": now_iso,
+        }
+    ).eq("id", invoice_id).execute()
+
+    return get_invoice_detail(invoice_id)
 
 
 def apply_human_review(invoice_id: str, payload: HumanReviewRequest) -> InvoiceDetailResponse:

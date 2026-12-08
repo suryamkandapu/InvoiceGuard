@@ -109,6 +109,9 @@ function InvoiceReviewContent() {
   const [reviewerNotes, setReviewerNotes] = useState("");
 
   const [showOverridePanel, setShowOverridePanel] = useState(false);
+  const [auditHistoryOpen, setAuditHistoryOpen] = useState(false);
+  const [decisionEditing, setDecisionEditing] = useState(true);
+  const [selectedDecision, setSelectedDecision] = useState<"approved" | "rejected">("approved");
   const [overrideReason, setOverrideReason] = useState("");
   const [submittingAction, setSubmittingAction] = useState<
     null | "save" | "approve" | "reject" | "reopen"
@@ -199,6 +202,19 @@ function InvoiceReviewContent() {
   }, [invoiceId, hydrateFromDetail]);
 
   useEffect(() => {
+    if (!invoice) return;
+    if (invoice.status === "Rejected") {
+      setSelectedDecision("rejected");
+      setDecisionEditing(false);
+    } else if (invoice.status === "Approved") {
+      setSelectedDecision("approved");
+      setDecisionEditing(false);
+    } else {
+      setDecisionEditing(true);
+    }
+  }, [invoice?.id, invoice?.status]);
+
+  useEffect(() => {
     loadDetail();
   }, [loadDetail]);
 
@@ -262,6 +278,7 @@ function InvoiceReviewContent() {
 
   const isApproved = (invoice?.status || "").toLowerCase() === "approved";
   const isRejected = (invoice?.status || "").toLowerCase() === "rejected";
+  const isFinalizedDecision = isApproved || isRejected;
   const submitting = submittingAction !== null;
 
   function renderSourceBadge(fieldKey: string) {
@@ -477,7 +494,7 @@ function InvoiceReviewContent() {
             href="/policy"
             className="rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-800 shadow-2xs transition hover:bg-stone-50"
           >
-            Policy & RAG
+            Policy
           </Link>
           <button
             type="button"
@@ -1081,173 +1098,202 @@ function InvoiceReviewContent() {
               Audit Decision & Sign-Off
             </h3>
 
-            <div className="mt-3">
-              <label className="mb-1 block text-xs font-medium text-stone-700">
-                Reviewer Audit Notes{" "}
-                {isRejected && (
-                  <span className="text-red-700">
-                    (Required to reopen a Rejected invoice)
-                  </span>
-                )}
-              </label>
-              <textarea
-                rows={2}
-                value={reviewerNotes}
-                onChange={(e) => setReviewerNotes(e.target.value)}
-                readOnly={isApproved}
-                placeholder="Add audit notes, reconciliation remarks, or rejection rationale..."
-                className="w-full rounded-lg border border-stone-300 bg-[#FAF8F5] px-3 py-2 text-xs text-stone-900 focus:border-[#1C1B19] focus:bg-white focus:outline-none read-only:opacity-80"
-              />
-            </div>
-
-            {criticalCount > 0 && !isApproved && (
-              <div
-                ref={overrideSectionRef}
-                className="mt-4 rounded-xl border border-amber-300 bg-amber-50/90 p-3.5 text-xs text-amber-950"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 font-semibold">
-                    <Lock className="h-3.5 w-3.5 text-amber-800" />
-                    Standard Approval Locked ({criticalCount} unresolved critical{" "}
-                    {criticalCount === 1 ? "check" : "checks"})
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setShowOverridePanel((v) => !v)}
-                    className="font-mono text-[11px] font-semibold underline underline-offset-2 hover:text-amber-800"
-                  >
-                    {showOverridePanel
-                      ? "Cancel Override"
-                      : "Request Policy Override"}
-                  </button>
-                </div>
-
-                {showOverridePanel && (
-                  <div className="mt-3 space-y-2.5 border-t border-amber-200 pt-3">
-                    <label className="block text-[11px] font-semibold">
-                      Mandatory Override Reason (min 5 characters):
-                    </label>
-                    <input
-                      type="text"
-                      value={overrideReason}
-                      onChange={(e) => setOverrideReason(e.target.value)}
-                      placeholder="Enter formal policy override justification..."
-                      className="w-full rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs text-stone-900 focus:border-amber-700 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      disabled={
-                        submitting || overrideReason.trim().length < 5
-                      }
-                      onClick={() => handleAction("approved", true)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-800 px-3.5 py-2 text-xs font-medium text-white transition hover:bg-amber-900 disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {submittingAction === "approve" ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <ShieldAlert className="h-3.5 w-3.5" />
-                      )}
-                      Commit Critical Override & Approve
-                    </button>
+            <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
+              {/* Left Side: Notes */}
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-stone-700">
+                  Reviewer Notes
+                </label>
+                {!isFinalizedDecision || decisionEditing ? (
+                  <textarea
+                    rows={4}
+                    value={reviewerNotes}
+                    onChange={(e) => setReviewerNotes(e.target.value)}
+                    placeholder="Enter audit notes, reconciliation remarks, or decision rationale..."
+                    className="w-full rounded-lg border border-stone-300 bg-[#FAF8F5] px-3 py-2 text-xs leading-relaxed text-stone-900 focus:border-[#1C1B19] focus:bg-white focus:outline-none"
+                  />
+                ) : (
+                  <div className="min-h-[96px] rounded-lg border border-stone-200 bg-[#FAF8F5] px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap text-stone-800">
+                    {reviewerNotes.trim()
+                      ? reviewerNotes
+                      : "No reviewer notes recorded."}
                   </div>
                 )}
               </div>
-            )}
 
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-2.5 border-t border-stone-100 pt-4">
-              {!isApproved ? (
+              {/* Right Side: Approve or Reject */}
+              <div className="flex flex-col justify-between rounded-lg border border-stone-200/80 bg-[#FAF8F5]/60 p-3.5">
+                <div>
+                  <span className="block text-xs font-medium text-stone-700">
+                    Decision
+                  </span>
+                  <p className="mt-0.5 text-[11px] text-stone-500">
+                    {!isFinalizedDecision || decisionEditing
+                      ? "Choose Approve or Reject, then click Save below."
+                      : `Recorded decision: ${invoice.status}.`}
+                  </p>
+
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={submitting || (isFinalizedDecision && !decisionEditing)}
+                      onClick={() => setSelectedDecision("approved")}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition ${
+                        selectedDecision === "approved"
+                          ? "border-emerald-700 bg-emerald-700 text-white"
+                          : "border-stone-300 bg-white text-stone-800 hover:bg-stone-50"
+                      } disabled:cursor-not-allowed disabled:opacity-50`}
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      Approve
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={submitting || (isFinalizedDecision && !decisionEditing)}
+                      onClick={() => setSelectedDecision("rejected")}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition ${
+                        selectedDecision === "rejected"
+                          ? "border-red-700 bg-red-700 text-white"
+                          : "border-stone-300 bg-white text-stone-800 hover:bg-stone-50"
+                      } disabled:cursor-not-allowed disabled:opacity-50`}
+                    >
+                      <XCircle className="h-3.5 w-3.5" />
+                      Reject
+                    </button>
+                  </div>
+                </div>
+
+                {criticalCount > 0 && (!isFinalizedDecision || decisionEditing) && (
+                  <div
+                    ref={overrideSectionRef}
+                    className="mt-3 rounded-lg border border-amber-300 bg-amber-50/90 p-2.5 text-[11px] text-amber-950"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1 font-semibold">
+                        <Lock className="h-3 w-3 text-amber-800" />
+                        {criticalCount} critical {criticalCount === 1 ? "check" : "checks"}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowOverridePanel((v) => !v)}
+                        className="font-mono text-[11px] font-semibold underline underline-offset-2 hover:text-amber-800"
+                      >
+                        {showOverridePanel ? "Cancel Override" : "Request Override"}
+                      </button>
+                    </div>
+                    {showOverridePanel && (
+                      <div className="mt-2 space-y-2 border-t border-amber-200 pt-2">
+                        <input
+                          type="text"
+                          value={overrideReason}
+                          onChange={(e) => setOverrideReason(e.target.value)}
+                          placeholder="Override justification (min 5 chars)..."
+                          className="w-full rounded border border-amber-400 bg-white px-2.5 py-1 text-xs text-stone-900 focus:border-amber-700 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={submitting || overrideReason.trim().length < 5}
+                          onClick={() => {
+                            setSelectedDecision("approved");
+                            void handleAction("approved", true);
+                          }}
+                          className="inline-flex items-center gap-1 rounded bg-amber-800 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-900 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          <ShieldAlert className="h-3.5 w-3.5" />
+                          Commit Override & Approve
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Bottom Full Save / Re-Verify Action */}
+            <div className="mt-4 flex items-center justify-end border-t border-stone-100 pt-4">
+              {!isFinalizedDecision || decisionEditing ? (
                 <button
                   type="button"
                   disabled={submitting}
-                  onClick={() => handleAction(undefined, false)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-3.5 py-2 text-xs font-medium text-stone-800 transition hover:bg-stone-50 disabled:opacity-50"
+                  onClick={async () => {
+                    await handleAction(selectedDecision, false);
+                    setDecisionEditing(false);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1C1B19] px-4 py-2 text-xs font-medium text-white transition hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  {submittingAction === "save" ? (
+                  {submitting ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <Save className="h-3.5 w-3.5" />
                   )}
-                  Save & Re-Verify
+                  Save
                 </button>
               ) : (
-                <span className="inline-flex items-center gap-1.5 text-xs text-stone-500">
-                  <Lock className="h-3.5 w-3.5 text-emerald-700" />
-                  Approved record locked
-                </span>
+                <button
+                  type="button"
+                  disabled={submitting || (isRejected && !reviewerNotes.trim())}
+                  onClick={async () => {
+                    if (isRejected) {
+                      await handleAction("needs_review", false);
+                    }
+                    setDecisionEditing(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-4 py-2 text-xs font-medium text-stone-800 transition hover:bg-stone-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Re-Verify
+                </button>
               )}
-
-              <div className="flex flex-wrap items-center gap-2">
-                {isApproved ? (
-                  <button
-                    type="button"
-                    disabled
-                    className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-900"
-                  >
-                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />
-                    Approved
-                  </button>
-                ) : (
-                  <>
-                    {isRejected ? (
-                      <button
-                        type="button"
-                        disabled={submitting || !reviewerNotes.trim()}
-                        onClick={() => handleAction("needs_review", false)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-sky-300 bg-sky-50 px-3.5 py-2 text-xs font-medium text-sky-950 transition hover:bg-sky-100 disabled:opacity-50"
-                      >
-                        {submittingAction === "reopen" ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <RotateCcw className="h-3.5 w-3.5" />
-                        )}
-                        Reopen Invoice
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={submitting}
-                        onClick={() => handleAction("rejected", false)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-3.5 py-2 text-xs font-medium text-red-900 transition hover:bg-red-100 disabled:opacity-50"
-                      >
-                        {submittingAction === "reject" ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <XCircle className="h-3.5 w-3.5" />
-                        )}
-                        Reject
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      disabled={
-                        submitting || isRejected || criticalCount > 0
-                      }
-                      onClick={() => handleAction("approved", false)}
-                      title={
-                        criticalCount > 0
-                          ? "Resolve critical issues or use Request Policy Override"
-                          : "Approve invoice"
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#1C1B19] px-4 py-2 text-xs font-medium text-white shadow-2xs transition hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {submittingAction === "approve" ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
-                      ) : (
-                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-                      )}
-                      Approve Invoice
-                    </button>
-                  </>
-                )}
-              </div>
             </div>
           </section>
 
-          {/* Invoice Audit History */}
-          <InvoiceAuditHistory invoice={invoice} />
+          {/* See Audit History Pop-Up Trigger */}
+          <div className="flex items-center justify-between gap-4 rounded-xl border border-stone-200/90 bg-white px-5 py-4 shadow-2xs">
+            <div>
+              <h2 className="font-serif text-base font-semibold text-[#141413]">
+                Invoice Audit History
+              </h2>
+              <p className="mt-0.5 text-xs text-stone-500">
+                View recorded lifecycle timestamps, verification checks, and reviewer notes.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAuditHistoryOpen(true)}
+              className="shrink-0 rounded-lg border border-stone-300 bg-[#FAF8F5] px-3.5 py-2 text-xs font-medium text-[#1C1B19] shadow-2xs transition hover:bg-stone-100"
+            >
+              See Audit History
+            </button>
+          </div>
         </div>
       </div>
+
+      {auditHistoryOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]"
+          onClick={() => setAuditHistoryOpen(false)}
+        >
+          <div
+            className="relative max-h-[88vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-stone-200 bg-[#FAF8F5] p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center justify-between border-b border-stone-200/80 pb-3">
+              <span className="font-mono text-[11px] font-medium tracking-wide text-stone-500 uppercase">
+                Audit Trail Pop-Up
+              </span>
+              <button
+                type="button"
+                onClick={() => setAuditHistoryOpen(false)}
+                className="rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-xs font-medium text-stone-700 transition hover:bg-stone-100"
+              >
+                Close
+              </button>
+            </div>
+            <InvoiceAuditHistory invoice={invoice} />
+          </div>
+        </div>
+      )}
 
       <ApprovalBlockedModal
         open={blockedModal.open}

@@ -4,6 +4,8 @@ import type {
   HumanReviewPayload,
   InvoiceDetail,
   InvoiceSummary,
+  PaginatedInvoicesResponse,
+  PaymentStatus,
   RagQueryResponse,
   ReferenceDocType,
   ReferenceDocument,
@@ -184,13 +186,41 @@ export async function checkBackendHealth(): Promise<boolean> {
   }
 }
 
-export async function fetchInvoices(status?: string): Promise<InvoiceSummary[]> {
+export interface FetchInvoicesParams {
+  status?: string;
+  payment_status?: "unpaid" | "paid" | "all";
+  search?: string;
+  page?: number;
+  limit?: number;
+}
+
+export async function fetchInvoicesPaginated(
+  params: FetchInvoicesParams = {}
+): Promise<PaginatedInvoicesResponse> {
   const url = new URL(`${API_BASE}/api/invoices`);
-  if (status && status !== "ALL") {
-    url.searchParams.set("status", status);
+  if (params.status && params.status !== "All" && params.status !== "ALL") {
+    url.searchParams.set("status", params.status);
   }
+  if (params.payment_status && params.payment_status !== "all") {
+    url.searchParams.set("payment_status", params.payment_status);
+  }
+  if (params.search && params.search.trim()) {
+    url.searchParams.set("search", params.search.trim());
+  }
+  url.searchParams.set("page", String(params.page ?? 1));
+  url.searchParams.set("limit", String(params.limit ?? 10));
+
   const res = await fetch(url.toString(), { cache: "no-store" });
-  return handleResponse<InvoiceSummary[]>(res);
+  return handleResponse<PaginatedInvoicesResponse>(res);
+}
+
+export async function fetchInvoices(status?: string): Promise<InvoiceSummary[]> {
+  const res = await fetchInvoicesPaginated({
+    status,
+    page: 1,
+    limit: 100,
+  });
+  return res.items;
 }
 
 export async function fetchInvoiceDetail(id: string): Promise<InvoiceDetail> {
@@ -218,6 +248,18 @@ export async function submitInvoiceReview(
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+  });
+  return handleResponse<InvoiceDetail>(res);
+}
+
+export async function updateInvoicePaymentStatus(
+  id: string,
+  paymentStatus: PaymentStatus
+): Promise<InvoiceDetail> {
+  const res = await fetch(`${API_BASE}/api/invoices/${id}/payment-status`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ payment_status: paymentStatus }),
   });
   return handleResponse<InvoiceDetail>(res);
 }
