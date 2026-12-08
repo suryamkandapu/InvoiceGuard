@@ -264,3 +264,26 @@ def answer_rag_question(
         grounded=True,
         citations=citations,
     )
+
+def get_reference_document_file(document_id: str) -> tuple[bytes, str]:
+    """Return raw file bytes and file_name for a stored reference document."""
+    from fastapi import HTTPException
+    from app.services.storage_service import download_reference_file
+
+    sb = get_supabase_client()
+    res = (
+        sb.table("reference_documents")
+        .select("id, file_name, storage_path")
+        .eq("id", document_id)
+        .limit(1)
+        .execute()
+    )
+    rows = res.data or []
+    if not rows:
+        raise HTTPException(status_code=404, detail="Reference document not found.")
+    doc = rows[0]
+    storage_path = doc.get("storage_path")
+    if not storage_path:
+        raise HTTPException(status_code=404, detail="Stored file path not found for document.")
+    file_name = doc.get("file_name") or "reference-document.pdf"
+    return download_reference_file(storage_path), file_name

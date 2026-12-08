@@ -317,3 +317,6 @@ export async function queryKnowledgeBase(
   });
   return handleResponse<RagQueryResponse>(res);
 }
+export function getReferenceDocumentFileUrl(documentId: string): string {
+  return `${API_BASE}/api/rag/documents/${encodeURIComponent(documentId)}/file`;
+}

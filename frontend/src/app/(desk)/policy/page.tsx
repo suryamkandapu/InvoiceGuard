@@ -20,6 +20,7 @@ import {
   fetchReferenceDocuments,
   getFriendlyErrorSummary,
   queryKnowledgeBase,
+  getReferenceDocumentFileUrl,
   uploadReferenceDocument,
 } from "@/lib/api";
 import type {
@@ -189,7 +190,7 @@ export default function PolicyPage() {
       {/* Separation Note from Deterministic Verification */}
       <div className="rounded-xl border border-stone-200/80 bg-white px-4 py-3 text-xs text-stone-600 shadow-2xs">
         <span className="font-semibold text-[#141413]">
-          Policy & Contract Guidance (RAG):{" "}
+          Policy & Contract Guidance:{" "}
         </span>
         Answers are retrieved from indexed reference documents and remain
         separate from deterministic invoice arithmetic, date, and duplicate
@@ -291,21 +292,24 @@ export default function PolicyPage() {
                   return (
                     <div
                       key={doc.id}
-                      className="flex items-center justify-between gap-3 px-4 py-3 text-xs"
+                      className="flex items-center justify-between gap-3 px-4 py-3 text-xs transition hover:bg-[#FAF8F5]/80"
                     >
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
                           <FileCheck2 className="h-4 w-4 shrink-0 text-emerald-700" />
-                          <span className="truncate font-medium text-[#141413]">
+                          <span
+                            className="truncate font-medium text-[#141413]"
+                            title={doc.file_name}
+                          >
                             {doc.file_name}
                           </span>
                           {sampleFlag && (
-                            <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-900">
+                            <span className="shrink-0 whitespace-nowrap rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-900">
                               Sample / Synthetic
                             </span>
                           )}
                         </div>
-                        <p className="mt-1 font-mono text-[11px] text-stone-500">
+                        <p className="mt-1 truncate font-mono text-[11px] text-stone-500">
                           {doc.document_type}
                           {doc.vendor_name ? ` · ${doc.vendor_name}` : ""}
                           {typeof doc.chunk_count === "number"
@@ -315,15 +319,25 @@ export default function PolicyPage() {
                         </p>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => setDocToDelete(doc)}
-                        className="rounded-lg p-1.5 text-stone-400 transition hover:bg-red-50 hover:text-red-700"
-                        title="Delete reference document"
-                        aria-label={`Delete ${doc.file_name}`}
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <a
+                          href={getReferenceDocumentFileUrl(doc.id)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex shrink-0 items-center whitespace-nowrap rounded-lg border border-stone-200 bg-white px-2.5 py-1 font-mono text-[11px] font-medium text-stone-700 transition hover:border-stone-400 hover:bg-stone-50"
+                        >
+                          View PDF
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => setDocToDelete(doc)}
+                          className="shrink-0 rounded-lg p-1.5 text-stone-400 transition hover:bg-red-50 hover:text-red-700"
+                          title="Delete reference document"
+                          aria-label={`Delete ${doc.file_name}`}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
