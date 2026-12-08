@@ -61,6 +61,7 @@ export default function PolicyPage() {
   const [docType, setDocType] = useState<ReferenceDocType>("vendor_policy");
   const [vendorTag, setVendorTag] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
 
   const [docToDelete, setDocToDelete] = useState<ReferenceDocument | null>(
     null
@@ -105,9 +106,18 @@ export default function PolicyPage() {
     loadDocs();
   }, [loadDocs]);
 
-  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  async function processReferenceFile(file: File) {
+    const lowerName = file.name.toLowerCase();
+    const allowed = [".pdf", ".txt", ".md"].some((ext) => lowerName.endsWith(ext));
+    if (!allowed) {
+      setNoticeModal({
+        open: true,
+        title: "Unsupported Document Format",
+        message: `"${file.name}" is not supported. Please drop or select a PDF, TXT, or MD file.`,
+        severity: "warning",
+      });
+      return;
+    }
     setUploading(true);
     try {
       await uploadReferenceDocument(file, docType, vendorTag);
@@ -128,8 +138,36 @@ export default function PolicyPage() {
       });
     } finally {
       setUploading(false);
-      e.target.value = "";
     }
+  }
+
+  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await processReferenceFile(file);
+    e.target.value = "";
+  }
+
+  function handleDragOver(e: React.DragEvent<HTMLLabelElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!uploading) setIsDragging(true);
+  }
+
+  function handleDragLeave(e: React.DragEvent<HTMLLabelElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+  }
+
+  async function handleDrop(e: React.DragEvent<HTMLLabelElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+    if (uploading) return;
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    await processReferenceFile(file);
   }
 
   async function handleConfirmDeleteDoc() {
@@ -248,16 +286,35 @@ export default function PolicyPage() {
             </div>
           </div>
 
-          <label className="mt-3.5 flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-stone-300 bg-[#FAF8F5] px-4 py-4 text-xs font-medium text-stone-700 transition hover:border-stone-500 hover:bg-stone-100/70">
+          <label
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+            className={`mt-3.5 flex cursor-pointer flex-col items-center justify-center gap-1 rounded-xl border border-dashed px-4 py-5 text-center text-xs font-medium transition ${
+              isDragging
+                ? "border-amber-600 bg-amber-50/70 text-amber-950"
+                : "border-stone-300 bg-[#FAF8F5] text-stone-700 hover:border-stone-500 hover:bg-stone-100/70"
+            }`}
+          >
             {uploading ? (
-              <>
+              <span className="flex items-center gap-2">
                 <Loader2 className="h-4 w-4 animate-spin text-amber-700" />
                 Uploading & indexing reference document...
-              </>
+              </span>
+            ) : isDragging ? (
+              <span className="flex items-center gap-2 text-amber-900">
+                <Upload className="h-4 w-4 text-amber-700" />
+                Drop file here to upload & index
+              </span>
             ) : (
               <>
-                <Upload className="h-4 w-4 text-stone-600" />
-                Upload Reference Document
+                <span className="flex items-center gap-2">
+                  <Upload className="h-4 w-4 text-stone-600" />
+                  Drag & drop a file here, or click to browse
+                </span>
+                <span className="font-mono text-[10px] font-normal text-stone-500">
+                  Supports PDF, TXT, or MD
+                </span>
               </>
             )}
             <input
