@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from decimal import Decimal
 from typing import List, Optional, Tuple
@@ -7,6 +8,8 @@ from groq import Groq
 from pydantic import ValidationError
 from app.config import get_settings
 from app.schemas.invoice import LLMInvoiceExtraction, SourcedDecimal
+
+logger = logging.getLogger(__name__)
 
 EXTRACTION_SYSTEM_PROMPT = """You are a strict financial document data-extraction engine for InvoiceGuard.
 
@@ -59,10 +62,24 @@ _TOTAL_LABEL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_GENERIC_DOMAINS = {
+    "example.com",
+    "example.org",
+    "example.net",
+    "gmail.com",
+    "googlemail.com",
+    "yahoo.com",
+    "outlook.com",
+    "hotmail.com",
+    "icloud.com",
+    "proton.me",
+    "protonmail.com",
+}
 
-import logging
-
-logger = logging.getLogger(__name__)
+_NON_VENDOR_LINE_RE = re.compile(
+    r"^(?:---+\s*page\s*\d+\s*---+|\s*(?:tax\s+)?invoice\b|bill\s+to\b|ship\s+to\b|gstin\b|tax\s+id\b|invoice\s+number\b|purchase\s+order\b|subtotal\b|total\b|amount\s+due\b|payment\s+instructions\b)",
+    re.IGNORECASE,
+)
 
 
 def _normalize_for_source_check(text: str) -> str:
@@ -81,6 +98,52 @@ def verify_source_quote(source_text: Optional[str], normalized_doc_text: str) ->
     if len(norm_quote) < 2:
         return False
     return norm_quote in normalized_doc_text
+
+
+def _infer_vendor_from_domain(raw_text: str) -> Optional[Tuple[str, Optional[str]]]:
+    """Infer a vendor name from an email/domain in raw_text if present and non-generic."""
+    if not raw_text:
+        return None
+    for match in re.finditer(r"[\w.+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})", raw_text):
+        domain = match.group(1).lower()
+        if domain in _GENERIC_DOMAINS:
+            continue
+        base_label = domain.split(".")[0]
+        words = [
+            w
+            for w in re.split(r"[-_]+", base_label)
+            if len(w) > 1
+            and w.lower() not in {"billing", "accounts", "support", "info", "sales", "noreply"}
+        ]
+        if words:
+            inferred = " ".join(w.capitalize() for w in words)
+            return inferred, match.group(0)
+    return None
+
+
+def _recover_vendor_fallback(raw_text: str) -> Tuple[Optional[str], Optional[str], bool]:
+    """Return (vendor_name, source_text, is_verbatim_in_raw_text) if deterministically recoverable."""
+    if not raw_text:
+        return None, None, False
+
+    for line in raw_text.splitlines():
+        cleaned = re.sub(
+            r"^---+\s*page\s*\d+\s*---+$", "", line.strip(), flags=re.IGNORECASE
+        ).strip()
+        if not cleaned or len(cleaned) < 3 or len(cleaned) > 100:
+            continue
+        if _NON_VENDOR_LINE_RE.match(cleaned):
+            continue
+        if re.fullmatch(r"[\d\s.,:/$-]+", cleaned):
+            continue
+        return cleaned, cleaned, True
+
+    domain_match = _infer_vendor_from_domain(raw_text)
+    if domain_match:
+        inferred_name, email_or_domain = domain_match
+        return inferred_name, email_or_domain, False
+
+    return None, None, False
 
 
 def _extract_competing_total_amounts(raw_text: str) -> List[Decimal]:
@@ -197,6 +260,18 @@ def verify_extraction_sources(
         else:
             field_obj.verified = False
             field_obj.warning = "Not found in document – verify manually"
+
+    if extraction.vendor_name.value is None:
+        fallback_name, fallback_source, is_verbatim = _recover_vendor_fallback(raw_text)
+        if fallback_name:
+            extraction.vendor_name.value = fallback_name
+            extraction.vendor_name.source_text = fallback_source
+            if is_verbatim and verify_source_quote(fallback_source, norm_doc):
+                extraction.vendor_name.verified = True
+                extraction.vendor_name.warning = None
+            else:
+                extraction.vendor_name.verified = False
+                extraction.vendor_name.warning = "Inferred from document reference – verify vendor name"
 
     for item in extraction.line_items:
         has_any_value = any(
