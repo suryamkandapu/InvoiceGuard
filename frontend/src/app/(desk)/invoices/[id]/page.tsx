@@ -1232,7 +1232,7 @@ function InvoiceReviewContent() {
               ) : (
                 <button
                   type="button"
-                  disabled={submitting || (isRejected && !reviewerNotes.trim())}
+                  disabled={submitting}
                   onClick={async () => {
                     if (isRejected) {
                       await handleAction("needs_review", false);
