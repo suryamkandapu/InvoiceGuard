@@ -217,6 +217,90 @@ def _cleanup_storage_best_effort(sb: Any, storage_path: Optional[str]) -> None:
         pass
 
 
+
+_INVOICE_KEYWORDS = (
+    "invoice",
+    "tax invoice",
+    "bill to",
+    "gstin",
+    "gst",
+    "subtotal",
+    "total",
+    "amount due",
+    "due date",
+    "purchase order",
+    "po number",
+    "qty",
+    "quantity",
+    "unit price",
+)
+
+
+def _evaluate_invoice_document_gate(
+    raw_text: str,
+    extracted: "LLMInvoiceExtraction",
+) -> tuple[bool, str, str, str]:
+    """
+    Validate that the uploaded document resembles an invoice and has at least 5
+    matched/grounded invoice details before persisting.
+    Returns (is_valid, code, title, message).
+    """
+    text_lower = (raw_text or "").lower()
+    keyword_matches = sum(1 for kw in _INVOICE_KEYWORDS if kw in text_lower)
+
+    core_values = [
+        extracted.vendor_name.value,
+        extracted.invoice_number.value,
+        extracted.invoice_date.value,
+        extracted.due_date.value,
+        extracted.subtotal.value,
+        extracted.tax_amount.value,
+        extracted.total_amount.value,
+        extracted.amount_due.value,
+    ]
+    populated_core_count = sum(1 for v in core_values if v is not None and str(v).strip() != "")
+
+    grounded_fields = [
+        extracted.vendor_name.verified,
+        extracted.vendor_address.verified,
+        extracted.tax_id.verified,
+        extracted.invoice_number.verified,
+        extracted.purchase_order_number.verified,
+        extracted.invoice_date.verified,
+        extracted.due_date.verified,
+        extracted.currency.verified,
+        extracted.subtotal.verified,
+        extracted.tax_amount.verified,
+        extracted.discount_amount.verified,
+        extracted.total_amount.verified,
+        extracted.amount_due.verified,
+    ]
+    verified_field_count = sum(1 for flag in grounded_fields if bool(flag))
+    verified_line_items = sum(1 for item in extracted.line_items if bool(item.verified))
+    matched_detail_count = verified_field_count + verified_line_items
+
+    if keyword_matches == 0 and populated_core_count < 2:
+        return (
+            False,
+            "NOT_AN_INVOICE",
+            "Not an Invoice Image",
+            "This file does not appear to be an invoice. Please insert a proper invoice image or PDF.",
+        )
+
+    if matched_detail_count < 5:
+        return (
+            False,
+            "LOW_CLARITY_INVOICE",
+            "Clarity Image Needed",
+            (
+                f"Only {matched_detail_count} invoice detail(s) matched and important invoice details "
+                "did not match clearly. Please upload a clearer invoice image."
+            ),
+        )
+
+    return True, "", "", ""
+
+
 def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetailResponse:
     """Validate, block exact duplicates before storage/DB writes, extract, verify, and save."""
     validated = validate_uploaded_file(file_name, file_bytes)
@@ -238,6 +322,19 @@ def process_and_store_invoice(file_name: str, file_bytes: bytes) -> InvoiceDetai
         raise HTTPException(
             status_code=502,
             detail=extract_err or "AI extraction failed.",
+        )
+
+    is_valid_doc, gate_code, gate_title, gate_msg = _evaluate_invoice_document_gate(
+        processed.raw_text, extracted
+    )
+    if not is_valid_doc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": gate_code,
+                "title": gate_title,
+                "message": gate_msg,
+            },
         )
 
     raw_discount = _num_to_float(extracted.discount_amount.value)

@@ -28,7 +28,7 @@ EXTRACTION RULES:
 7. For "amount_due": when an explicit "Amount Due", "Total Due", or "Balance Due" figure appears, extract it with its exact "source_text".
 8. For "discount_amount": extract any explicit invoice-level discount, rebate, or promotional deduction as a NON-NEGATIVE plain number (e.g., if the invoice shows "Discount -$76.00" or "Discount (10%): -$50.00", return value 76.00 or 50.00 and copy the exact line into "source_text"). If the invoice explicitly states "$0.00" discount, return 0.00. If no discount is mentioned or the discount amount is unreadable, set both "value" and "source_text" to null.
 9. Output ONLY valid JSON matching the exact schema requested. No markdown fences or commentary.
-10. For "vendor_name": extract the issuing seller/supplier company name (typically the prominent header at the top of the invoice above "INVOICE" / "TAX INVOICE" / "GSTIN" / "Tax ID", or in a vendor/supplier block)—never the buyer/recipient in "Bill To" / "Ship To". For metadata fields like "invoice_number", "invoice_date", "due_date", "purchase_order_number", and "currency", check both labeled lines and multi-column invoice header tables."""
+10. For "vendor_name": extract the issuing seller/supplier company name (typically the prominent header at the top of the invoice above "INVOICE" / "TAX INVOICE" / "GSTIN" / "Tax ID", or in a vendor/supplier / "From" block)—NEVER the buyer/customer/recipient in "Bill To" / "Ship To" / "Customer" / "Consignee" / "Sold To" / "Buyer". If the seller header is blurry or unreadable, return null rather than substituting the customer name. For metadata fields like "invoice_number", "invoice_date", and "due_date", extract even mixed alphanumeric codes (letters, digits, hyphens, slashes) and noisy OCR dates when clearly present, and set both "value" and "source_text" to null if too blurry to read with confidence."""
 
 JSON_SCHEMA_GUIDE = """Return valid JSON with this exact structure:
 {
@@ -76,10 +76,49 @@ _GENERIC_DOMAINS = {
     "protonmail.com",
 }
 
-_NON_VENDOR_LINE_RE = re.compile(
-    r"^(?:---+\s*page\s*\d+\s*---+|\s*(?:tax\s+)?invoice\b|bill\s+to\b|ship\s+to\b|gstin\b|tax\s+id\b|invoice\s+number\b|purchase\s+order\b|subtotal\b|total\b|amount\s+due\b|payment\s+instructions\b)",
+_RECIPIENT_BLOCK_RE = re.compile(
+    r"\b(?:bill\s+to|ship\s+to|sold\s+to|deliver\s+to|consignee|customer\s*(?:name)?|buyer|recipient)\b",
     re.IGNORECASE,
 )
+
+_NON_VENDOR_LINE_RE = re.compile(
+    r"^(?:---+\s*page\s*\d+\s*---+|\s*(?:tax\s+)?invoice\b|bill\s+to\b|ship\s+to\b|sold\s+to\b|deliver\s+to\b|consignee\b|customer\b|buyer\b|recipient\b|gstin\b|tax\s+id\b|invoice\s*(?:no|number|#)\b|inv\s*(?:no|#)\b|date\b|due\s+date\b|purchase\s+order\b|po\s*(?:no|#)\b|subtotal\b|total\b|amount\s+due\b|payment\s+instructions\b)",
+    re.IGNORECASE,
+)
+
+_COMPANY_SUFFIX_RE = re.compile(
+    r"\b(?:pvt\.?\s*ltd\.?|private\s+limited|ltd\.?|limited|inc\.?|corp\.?|corporation|llc|llp|co\.?|company|enterprises?|industries|solutions?|services?|motors?|systems?|technologies?|associates?)\b",
+    re.IGNORECASE,
+)
+
+_INVOICE_NUM_PATTERNS = [
+    re.compile(
+        r"\b(?:invoice\s*(?:no\.?|num\.?|number|#)?|inv\.?\s*(?:no\.?|#)?|bill\s*(?:no\.?|#)?)\s*[:#\-]?\s*([A-Z]{1,6}[A-Z0-9/-]{2,24}\d[A-Z0-9/-]*|\d+[A-Z/-][A-Z0-9/-]{1,20})",
+        re.IGNORECASE,
+    ),
+]
+
+_MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+_DATE_PATTERNS = [
+    re.compile(r"\b(\d{4})[/.-](\d{1,2})[/.-](\d{1,2})\b"),
+    re.compile(r"\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})\b"),
+    re.compile(r"\b(\d{1,2})\s+([A-Za-z]{3,9})[.,]?\s+(\d{2,4})\b"),
+    re.compile(r"\b([A-Za-z]{3,9})\s+(\d{1,2})[.,]?\s+(\d{2,4})\b"),
+]
 
 
 def _normalize_for_source_check(text: str) -> str:
@@ -121,22 +160,78 @@ def _infer_vendor_from_domain(raw_text: str) -> Optional[Tuple[str, Optional[str
     return None
 
 
+def _looks_like_recipient_context(
+    raw_text: str, candidate: Optional[str], source_text: Optional[str]
+) -> bool:
+    """Return True if candidate/source_text appears inside or under a customer/recipient block."""
+    if not raw_text:
+        return False
+    probe = (source_text or candidate or "").strip()
+    if not probe:
+        return False
+    lines = raw_text.splitlines()
+    probe_lower = probe.lower()
+    in_recipient_block = False
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if _RECIPIENT_BLOCK_RE.search(stripped):
+            in_recipient_block = True
+            if probe_lower in stripped.lower():
+                return True
+            continue
+        if in_recipient_block:
+            if not stripped or re.match(
+                r"^(?:sr\.?|s\.?\s*no\.?|item|description|qty|quantity|rate|amount|subtotal|tax|gst|total)\b",
+                stripped,
+                re.IGNORECASE,
+            ):
+                in_recipient_block = False
+            elif probe_lower in stripped.lower() or (
+                candidate and candidate.lower() in stripped.lower()
+            ):
+                window = " ".join(lines[max(0, idx - 3) : idx + 1])
+                if _RECIPIENT_BLOCK_RE.search(window):
+                    return True
+    return False
+
+
 def _recover_vendor_fallback(raw_text: str) -> Tuple[Optional[str], Optional[str], bool]:
-    """Return (vendor_name, source_text, is_verbatim_in_raw_text) if deterministically recoverable."""
+    """Return (vendor_name, source_text, is_verbatim_in_raw_text) from header lines only."""
     if not raw_text:
         return None, None, False
 
+    header_candidates: List[Tuple[int, str]] = []
     for line in raw_text.splitlines():
         cleaned = re.sub(
             r"^---+\s*page\s*\d+\s*---+$", "", line.strip(), flags=re.IGNORECASE
         ).strip()
-        if not cleaned or len(cleaned) < 3 or len(cleaned) > 100:
+        if not cleaned:
+            continue
+        if _RECIPIENT_BLOCK_RE.search(cleaned):
+            break
+        if len(cleaned) < 3 or len(cleaned) > 100:
             continue
         if _NON_VENDOR_LINE_RE.match(cleaned):
             continue
+        if not re.search(r"[A-Za-z]{2,}", cleaned):
+            continue
         if re.fullmatch(r"[\d\s.,:/$-]+", cleaned):
             continue
-        return cleaned, cleaned, True
+        label_stripped = re.sub(
+            r"^(?:vendor|supplier|seller|from)\s*[:\-]\s*", "", cleaned, flags=re.IGNORECASE
+        ).strip()
+        candidate = label_stripped or cleaned
+        if not re.search(r"[A-Za-z]{2,}", candidate):
+            continue
+        if _looks_like_recipient_context(raw_text, candidate, cleaned):
+            continue
+        score = 2 if _COMPANY_SUFFIX_RE.search(candidate) else 1
+        header_candidates.append((score, candidate))
+
+    if header_candidates:
+        header_candidates.sort(key=lambda item: item[0], reverse=True)
+        best = header_candidates[0][1]
+        return best, best, True
 
     domain_match = _infer_vendor_from_domain(raw_text)
     if domain_match:
@@ -144,6 +239,91 @@ def _recover_vendor_fallback(raw_text: str) -> Tuple[Optional[str], Optional[str
         return inferred_name, email_or_domain, False
 
     return None, None, False
+
+
+def _recover_invoice_number(raw_text: str) -> Optional[Tuple[str, str]]:
+    """Recover mixed alphanumeric invoice identifier and exact source snippet if present."""
+    if not raw_text:
+        return None
+    for pat in _INVOICE_NUM_PATTERNS:
+        for m in pat.finditer(raw_text):
+            val = m.group(1).strip().strip(".,;:")
+            if len(val) >= 3 and re.search(r"[A-Za-z]", val) and re.search(r"\d", val):
+                snippet = raw_text[max(0, m.start() - 5) : min(len(raw_text), m.end() + 5)].strip()
+                return val, snippet or val
+    return None
+
+
+def _normalize_year(y_str: str) -> Optional[int]:
+    try:
+        y = int(y_str)
+    except ValueError:
+        return None
+    if len(y_str) == 2:
+        return 2000 + y if y < 70 else 1900 + y
+    return y if 1900 <= y <= 2100 else None
+
+
+def _parse_date_candidate(raw_text: str, require_due: bool = False) -> Optional[Tuple[str, str]]:
+    """Parse OCR date strings into ISO YYYY-MM-DD with verbatim source snippet."""
+    if not raw_text:
+        return None
+    lines = raw_text.splitlines()
+    target_lines: List[str] = []
+    for ln in lines:
+        if require_due:
+            m_due = re.search(r"\bdue\s*date\b[:\s-]*", ln, re.IGNORECASE)
+            if m_due:
+                target_lines.append(ln[m_due.end():])
+        else:
+            m_inv = re.search(r"\b(?:invoice\s*date|inv\.?\s*date)\b[:\s-]*", ln, re.IGNORECASE)
+            if m_inv:
+                tail = ln[m_inv.end():]
+                # Stop before an inline "Due Date" label on the same line
+                tail = re.split(r"\bdue\s*date\b", tail, maxsplit=1, flags=re.IGNORECASE)[0]
+                target_lines.append(tail)
+            elif re.search(r"\bdate\b", ln, re.IGNORECASE) and not re.search(r"\bdue\s*date\b", ln, re.IGNORECASE):
+                target_lines.append(ln)
+
+    search_pool = target_lines if target_lines else lines
+
+    for line in search_pool:
+        for m in _DATE_PATTERNS[0].finditer(line):
+            y = _normalize_year(m.group(1))
+            mo, d = int(m.group(2)), int(m.group(3))
+            if y and 1 <= mo <= 12 and 1 <= d <= 31:
+                return f"{y:04d}-{mo:02d}-{d:02d}", m.group(0)
+
+        for m in _DATE_PATTERNS[1].finditer(line):
+            p1, p2 = int(m.group(1)), int(m.group(2))
+            y = _normalize_year(m.group(3))
+            if not y:
+                continue
+            if p1 > 12 and 1 <= p2 <= 12 and 1 <= p1 <= 31:
+                d, mo = p1, p2
+            elif p2 > 12 and 1 <= p1 <= 12 and 1 <= p2 <= 31:
+                mo, d = p1, p2
+            elif 1 <= p1 <= 31 and 1 <= p2 <= 12:
+                d, mo = p1, p2
+            else:
+                continue
+            return f"{y:04d}-{mo:02d}-{d:02d}", m.group(0)
+
+        for m in _DATE_PATTERNS[2].finditer(line):
+            d = int(m.group(1))
+            mo = _MONTH_MAP.get(m.group(2).lower())
+            y = _normalize_year(m.group(3))
+            if y and mo and 1 <= d <= 31:
+                return f"{y:04d}-{mo:02d}-{d:02d}", m.group(0)
+
+        for m in _DATE_PATTERNS[3].finditer(line):
+            mo = _MONTH_MAP.get(m.group(1).lower())
+            d = int(m.group(2))
+            y = _normalize_year(m.group(3))
+            if y and mo and 1 <= d <= 31:
+                return f"{y:04d}-{mo:02d}-{d:02d}", m.group(0)
+
+    return None
 
 
 def _extract_competing_total_amounts(raw_text: str) -> List[Decimal]:
@@ -261,6 +441,25 @@ def verify_extraction_sources(
             field_obj.verified = False
             field_obj.warning = "Not found in document – verify manually"
 
+    if extraction.vendor_name.value is not None and _looks_like_recipient_context(
+        raw_text, extraction.vendor_name.value, extraction.vendor_name.source_text
+    ):
+        fallback_name, fallback_source, is_verbatim = _recover_vendor_fallback(raw_text)
+        if fallback_name:
+            extraction.vendor_name.value = fallback_name
+            extraction.vendor_name.source_text = fallback_source
+            if is_verbatim and verify_source_quote(fallback_source, norm_doc):
+                extraction.vendor_name.verified = True
+                extraction.vendor_name.warning = None
+            else:
+                extraction.vendor_name.verified = False
+                extraction.vendor_name.warning = "Inferred from document reference – verify vendor name"
+        else:
+            extraction.vendor_name.value = None
+            extraction.vendor_name.source_text = None
+            extraction.vendor_name.verified = False
+            extraction.vendor_name.warning = "Unverified – customer/recipient matched instead of seller header"
+
     if extraction.vendor_name.value is None:
         fallback_name, fallback_source, is_verbatim = _recover_vendor_fallback(raw_text)
         if fallback_name:
@@ -272,6 +471,41 @@ def verify_extraction_sources(
             else:
                 extraction.vendor_name.verified = False
                 extraction.vendor_name.warning = "Inferred from document reference – verify vendor name"
+
+    if extraction.invoice_number.value is None:
+        inv_match = _recover_invoice_number(raw_text)
+        if inv_match:
+            inv_val, inv_src = inv_match
+            extraction.invoice_number.value = inv_val
+            extraction.invoice_number.source_text = inv_src
+            if verify_source_quote(inv_src, norm_doc):
+                extraction.invoice_number.verified = True
+                extraction.invoice_number.warning = None
+            else:
+                extraction.invoice_number.verified = False
+                extraction.invoice_number.warning = "Not found in document – verify manually"
+
+    if extraction.invoice_date.value is None:
+        inv_dt = _parse_date_candidate(raw_text, require_due=False)
+        if inv_dt:
+            dt_val, dt_src = inv_dt
+            extraction.invoice_date.value = dt_val
+            extraction.invoice_date.source_text = dt_src
+            extraction.invoice_date.verified = verify_source_quote(dt_src, norm_doc)
+            extraction.invoice_date.warning = (
+                None if extraction.invoice_date.verified else "Not found in document – verify manually"
+            )
+
+    if extraction.due_date.value is None:
+        due_dt = _parse_date_candidate(raw_text, require_due=True)
+        if due_dt:
+            dd_val, dd_src = due_dt
+            extraction.due_date.value = dd_val
+            extraction.due_date.source_text = dd_src
+            extraction.due_date.verified = verify_source_quote(dd_src, norm_doc)
+            extraction.due_date.warning = (
+                None if extraction.due_date.verified else "Not found in document – verify manually"
+            )
 
     for item in extraction.line_items:
         has_any_value = any(
